@@ -191,6 +191,7 @@ final class LlamaEngine {
                   temperature: Float,
                   topK: Int32,
                   topP: Float,
+                  grammar: String? = nil,
                   onToken: @escaping (String) -> Void,
                   onDone: @escaping (String) -> Void,
                   onError: @escaping (Error) -> Void) {
@@ -245,6 +246,17 @@ final class LlamaEngine {
             llama_sampler_chain_add(chain, llama_sampler_init_top_k(topK))
             llama_sampler_chain_add(chain, llama_sampler_init_top_p(topP, 1))
             llama_sampler_chain_add(chain, llama_sampler_init_temp(temperature))
+            // grammar 采样器接在温度之后、抽样之前，把输出形态焊死。
+            if let grammarText = grammar {
+                let grammarSampler = grammarText.withCString { grammarCString in
+                    "root".withCString { rootCString in
+                        llama_sampler_init_grammar(vocabPtr, grammarCString, rootCString)
+                    }
+                }
+                if let grammarSampler = grammarSampler {
+                    llama_sampler_chain_add(chain, grammarSampler)
+                }
+            }
             llama_sampler_chain_add(chain, llama_sampler_init_dist(UInt32.random(in: 0...UInt32.max)))
             defer { llama_sampler_free(chain) }
 

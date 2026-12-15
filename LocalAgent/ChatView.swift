@@ -4,12 +4,20 @@ struct ChatMessage: Identifiable {
     enum Role {
         case user
         case assistant
+        case tool
     }
 
     let id = UUID()
     let role: Role
     var text: String
     var isStreaming: Bool = false
+}
+
+/// 待确认的工具调用。
+struct PendingConfirm: Identifiable {
+    let id = UUID()
+    let title: String
+    let detail: String
 }
 
 struct ChatView: View {
@@ -21,6 +29,11 @@ struct ChatView: View {
     @State private var isGenerating: Bool = false
     @State private var errorText: String?
     @State private var deepThinking: Bool = false
+    @State private var agentMode: Bool = true
+
+    @State private var runner: AgentRunner?
+    @State private var pendingConfirm: PendingConfirm?
+    @State private var confirmCompletion: ((Bool) -> Void)?
 
     private let systemPrompt = "你是一个运行在 iPhone 本地的小型智能体，回答简洁、直接，用中文。"
 
@@ -34,6 +47,16 @@ struct ChatView: View {
         }
         .navigationTitle("对话")
         .navigationBarTitleDisplayMode(.inline)
+        .alert(item: $pendingConfirm) { item in
+            Alert(title: Text("确认执行「" + item.title + "」"),
+                  message: Text(item.detail),
+                  primaryButton: .default(Text("执行")) {
+                      answerConfirm(true)
+                  },
+                  secondaryButton: .cancel(Text("取消")) {
+                      answerConfirm(false)
+                  })
+        }
     }
 
     // MARK: - 片段
@@ -50,7 +73,9 @@ struct ChatView: View {
             Spacer()
             if isGenerating {
                 Button("停止") {
+                    runner?.cancel()
                     store.engine.cancelGeneration()
+                    isGenerating = false
                 }
                 .font(.caption)
             }
@@ -62,7 +87,7 @@ struct ChatView: View {
     private var transcript: some View {
         ScrollViewReader { proxy in
             ScrollView {
-                LazyVStack(alignment: .leading, spacing: 12) {
+                LazyVStack(alignment: .leading, spacing: 10) {
                     if messages.isEmpty {
                         placeholder
                     }
@@ -93,7 +118,7 @@ struct ChatView: View {
             Text("本地推理，不走网络")
                 .font(.headline)
             Text(modelReady
-                 ? "直接提问，模型在你的手机 CPU/GPU 上逐字生成。"
+                 ? "Agent 模式下它会调工具做事（日程、提醒、打开链接、跑快捷指令），聊天模式只回答问题。"
                  : "先到「模型」页下载或选中一个 GGUF，再回来提问。")
                 .font(.footnote)
                 .foregroundColor(.secondary)
@@ -105,26 +130,55 @@ struct ChatView: View {
         HStack {
             if message.role == .user { Spacer(minLength: 40) }
             VStack(alignment: .leading, spacing: 4) {
-                Text(message.text.isEmpty ? "…" : message.text)
-                    .font(.body)
-                    .textSelection(.enabled)
-                if message.isStreaming {
-                    ProgressView()
-                        .progressViewStyle(.linear)
-                        .frame(width: 60)
+                if message.role == .tool {
+                    HStack(alignment: .top, spacing: 6) {
+                        Image(systemName: "wrench.and.screwdriver")
+                            .font(.caption)
+                        Text(message.text)
+                            .font(.caption)
+                    }
+                    .foregroundColor(.secondary)
+                } else {
+                    Text(message.text.isEmpty ? "…" : message.text)
+                        .font(.body)
+                        .textSelection(.enabled)
+                    if message.isStreaming {
+                        ProgressView()
+                            .progressViewStyle(.linear)
+                            .frame(width: 60)
+                    }
                 }
             }
-            .padding(10)
-            .background(message.role == .user ? Color.accentColor.opacity(0.15) : Color.secondary.opacity(0.12))
+            .padding(message.role == .tool ? 0 : 10)
+            .background(background(for: message))
             .cornerRadius(10)
-            if message.role == .assistant { Spacer(minLength: 40) }
+            if message.role != .user { Spacer(minLength: 40) }
+        }
+    }
+
+    private func background(for message: ChatMessage) -> Color {
+        switch message.role {
+        case .user:
+            return Color.accentColor.opacity(0.15)
+        case .assistant:
+            return Color.secondary.opacity(0.12)
+        case .tool:
+            return Color.clear
         }
     }
 
     private var inputBar: some View {
         VStack(spacing: 6) {
-            HStack {
-                Toggle("深度思考", isOn: $deepThinking)
+            HStack(spacing: 10) {
+                Picker("", selection: $agentMode) {
+                    Text("Agent").tag(true)
+                    Text("聊天").tag(false)
+                }
+                .pickerStyle(.segmented)
+                .frame(width: 150)
+                .disabled(isGenerating)
+
+                Toggle("深想", isOn: $deepThinking)
                     .toggleStyle(SwitchToggleStyle(tint: .accentColor))
                     .font(.caption)
                     .disabled(!modelReady || isGenerating)
@@ -168,6 +222,13 @@ struct ChatView: View {
         }
     }
 
+    private func answerConfirm(_ approved: Bool) {
+        let completion = confirmCompletion
+        confirmCompletion = nil
+        pendingConfirm = nil
+        completion?(approved)
+    }
+
     private func send() {
         let text = input.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty else { return }
@@ -178,17 +239,27 @@ struct ChatView: View {
 
         errorText = nil
         input = ""
+        let history = messages
         messages.append(ChatMessage(role: .user, text: text))
         messages.append(ChatMessage(role: .assistant, text: "", isStreaming: true))
         let assistantID = messages[messages.count - 1].id
         isGenerating = true
 
-        let prompt = buildPrompt()
+        if agentMode {
+            startAgent(userMessage: text, history: history, assistantID: assistantID)
+        } else {
+            startChat(assistantID: assistantID)
+        }
+    }
+
+    private func startChat(assistantID: UUID) {
+        let prompt = buildPlainPrompt()
         store.engine.generate(prompt: prompt,
                               maxTokens: 512,
                               temperature: 0.7,
                               topK: 40,
                               topP: 0.95,
+                              grammar: nil,
                               onToken: { piece in
             appendToMessage(id: assistantID, piece: piece)
         }, onDone: { _ in
@@ -197,6 +268,40 @@ struct ChatView: View {
             errorText = error.localizedDescription
             finishMessage(id: assistantID)
         })
+    }
+
+    private func startAgent(userMessage: String, history: [ChatMessage], assistantID: UUID) {
+        let newRunner = AgentRunner(engine: store.engine)
+
+        newRunner.onAssistantText = { piece in
+            appendToMessage(id: assistantID, piece: piece)
+        }
+        newRunner.onToolCall = { spec, args in
+            let argText = args.keys.sorted().map { $0 + "=" + (args[$0] ?? "") }.joined(separator: " ")
+            messages.append(ChatMessage(role: .tool, text: "调用 " + spec.name + "（" + argText + "）"))
+        }
+        newRunner.onToolResult = { result in
+            messages.append(ChatMessage(role: .tool, text: result))
+        }
+        newRunner.onFinish = {
+            finishMessage(id: assistantID)
+        }
+        newRunner.onFailure = { message in
+            errorText = message
+            finishMessage(id: assistantID)
+        }
+        newRunner.confirm = { spec, args, completion in
+            var lines: [String] = []
+            for key in args.keys.sorted() {
+                lines.append(key + "：" + (args[key] ?? ""))
+            }
+            pendingConfirm = PendingConfirm(title: spec.title,
+                                            detail: lines.joined(separator: "\n"))
+            confirmCompletion = completion
+        }
+
+        runner = newRunner
+        newRunner.run(userMessage: userMessage, history: history, deepThinking: deepThinking)
     }
 
     private func appendToMessage(id: UUID, piece: String) {
@@ -214,20 +319,19 @@ struct ChatView: View {
         isGenerating = false
     }
 
-    /// Qwen3 用 ChatML 模板，这里手写，避免依赖 llama_chat_apply_template 的行为差异。
-    private func buildPrompt() -> String {
+    /// 纯聊天用的 ChatML 提示词。
+    private func buildPlainPrompt() -> String {
         var prompt = ""
         prompt += "<|im_start|>system\n" + systemPrompt + "<|im_end|>\n"
 
-        // 只带最近 8 轮，控制上下文长度。
         let recent = Array(messages.suffix(16))
         let lastUserID = recent.last(where: { $0.role == .user })?.id
         for message in recent {
+            if message.role == .tool { continue }
             if message.isStreaming { continue }
             if message.text.isEmpty { continue }
             let role = message.role == .user ? "user" : "assistant"
             var content = message.text
-            // Qwen3 的关闭思考开关要挂在用户消息末尾，写在 system 里不生效。
             if !deepThinking && message.id == lastUserID {
                 content += " /no_think"
             }
