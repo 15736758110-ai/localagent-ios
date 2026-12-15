@@ -627,7 +627,7 @@ final class LocalModelStore: ObservableObject {
                 let size = (attrs?[.size] as? NSNumber)?.int64Value ?? 0
                 let fileType = attrs?[.type] as? FileAttributeType
                 let isDir = fileType == .typeDirectory
-                let isSymlink = (try? url.resourceValues(forKeys: [.isSymbolicLinkKey])).isSymbolicLink ?? false
+                let isSymlink = false
 
                 var rel = url.path
                 if let range = rel.range(of: basePath) {
