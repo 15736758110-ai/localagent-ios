@@ -65,8 +65,23 @@ jobs:
       - name: Package unsigned IPA
         if: success()
         run: |
+          set -euo pipefail
           APP_PATH="build/Build/Products/Release-iphoneos/LocalAgent.app"
           test -d "$APP_PATH"
+
+          # Xcode 的 Embed Frameworks 阶段会走 bitcode_strip，在 CODE_SIGNING_ALLOWED=NO 下
+          # 会把 llama 二进制弄成空文件，这里显式覆盖成原始切片，保证可执行体存在。
+          rm -rf "$APP_PATH/Frameworks/llama.framework"
+          mkdir -p "$APP_PATH/Frameworks"
+          cp -R vendor/llama.xcframework/ios-arm64/llama.framework "$APP_PATH/Frameworks/"
+
+          SIZE=$(stat -f%z "$APP_PATH/Frameworks/llama.framework/llama")
+          echo "llama.framework binary bytes: $SIZE"
+          test "$SIZE" -gt 10000000
+
+          echo "--- linkage ---"
+          otool -L "$APP_PATH/LocalAgent" | head -8
+
           rm -rf Payload
           mkdir -p Payload
           cp -R "$APP_PATH" Payload/
