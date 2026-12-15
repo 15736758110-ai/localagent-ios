@@ -125,6 +125,30 @@ final class ModelDownloader: NSObject, ObservableObject {
     private override init() {
         super.init()
         restoreState()
+        DispatchQueue.main.async { [weak self] in
+            self?.resumeBackgroundTaskIfAny()
+        }
+    }
+
+    /// 冷启动后接回系统后台会话里仍在跑的下载任务。
+    ///
+    /// App 被系统杀掉时，后台 URLSession 的任务由系统托管、仍然存在；
+    /// 重新进入 App 时先把任务捞回来，界面继续显示进度，不重新下载。
+    /// 若是用户主动暂停（任务已取消），这里不会自动起新任务，保留手动「继续下载」。
+    private func resumeBackgroundTaskIfAny() {
+        guard let dest = finalURL, entry != nil else { return }
+        guard ModelDownloader.partialBytes(of: dest) > 0 else { return }
+        ensureSession().getTasksWithCompletionHandler { _, _, downloads in
+            guard let existing = downloads.first else { return }
+            DispatchQueue.main.async {
+                self.task = existing
+                self.isDownloading = true
+                self.activeEntryID = self.entry?.id
+                if self.statusText.isEmpty {
+                    self.statusText = "后台下载进行中…"
+                }
+            }
+        }
     }
 
     // MARK: - 对外
