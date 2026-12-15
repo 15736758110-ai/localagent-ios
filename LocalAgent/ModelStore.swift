@@ -259,8 +259,9 @@ extension ModelDownloader: URLSessionDownloadDelegate {
                 self.statusText = (host.isEmpty ? "该源" : host) + " 失败（" + reason + "），换下一个源…"
             }
             mirrorIndex += 1
-            session?.invalidateAndCancel()
-            session = nil
+            // 注意：这里的 session 是代理方法自带的参数，必须用 self.session 才能拿到属性。
+            self.session?.invalidateAndCancel()
+            self.session = nil
             beginMirror()
             return
         }
