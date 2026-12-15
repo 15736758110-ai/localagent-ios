@@ -595,6 +595,8 @@ final class LocalModelStore: ObservableObject {
                                                    includingPropertiesForKeys: [.fileSizeKey],
                                                    options: [.skipsHiddenFiles]) {
             for url in items where url.pathExtension.lowercased() == "gguf" {
+                // 重装/清理后磁盘上可能已无此文件，别把失效条目留在列表里。
+                guard fm.fileExists(atPath: url.path) else { continue }
                 let size = (try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
                 let info = try? GGUFInspector.inspect(url: url)
                 result.append(InstalledModel(url: url, bytes: Int64(size), info: info))
@@ -616,6 +618,9 @@ final class LocalModelStore: ObservableObject {
     func download(_ entry: ModelEntry) {
         guard !downloader.isDownloading else { return }
         let dest = destination(for: entry)
+        try? FileManager.default.createDirectory(at: dest.deletingLastPathComponent(),
+                                                 withIntermediateDirectories: true,
+                                                 attributes: nil)
         downloader.start(entry: entry, destination: dest)
     }
 
@@ -624,6 +629,7 @@ final class LocalModelStore: ObservableObject {
             engine.unload()
             loadedName = nil
         }
+        engineError = nil
         try? FileManager.default.removeItem(at: model.url)
         refresh()
     }
@@ -637,6 +643,16 @@ final class LocalModelStore: ObservableObject {
         isLoadingModel = true
         engineError = nil
         autoUnloaded = false
+
+        // 文件已不在磁盘上（重装/被清理）时，不要把路径丢给 llama 去报“No such file”。
+        guard FileManager.default.fileExists(atPath: model.path) else {
+            refresh()
+            DispatchQueue.main.async {
+                self.isLoadingModel = false
+                self.engineError = "模型文件已不存在，请在列表里重新下载"
+            }
+            return
+        }
 
         // 加载前先核对文件大小：下载不完整时 llama 只会报笼统的加载失败，
         // 这里先给出明确结论，并且不自动删除文件，让主人自己决定重下。
