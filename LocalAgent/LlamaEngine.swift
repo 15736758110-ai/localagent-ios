@@ -1,0 +1,348 @@
+import Foundation
+import llama
+
+enum LlamaEngineError: LocalizedError {
+    case modelLoadFailed(String)
+    case contextCreateFailed
+    case notLoaded
+    case decodeFailed(Int32)
+
+    var errorDescription: String? {
+        switch self {
+        case .modelLoadFailed(let path):
+            return "模型加载失败：" + path
+        case .contextCreateFailed:
+            return "推理上下文创建失败（内存不足或量化不受支持）"
+        case .notLoaded:
+            return "尚未加载模型"
+        case .decodeFailed(let code):
+            return "推理执行失败，错误码 " + String(code)
+        }
+    }
+}
+
+/// 端侧推理引擎。加载一次模型，之后按轮次流式生成。
+/// 全部重活跑在私有串行队列上，回调统一切回主线程。
+final class LlamaEngine {
+
+    private var model: OpaquePointer?
+    private var ctx: OpaquePointer?
+    private var vocab: OpaquePointer?
+    private let queue = DispatchQueue(label: "localagent.llama.engine", qos: .userInitiated)
+    private let stateLock = NSLock()
+    private var cancelFlag = false
+    private var nCtxValue: Int32 = 2048
+
+    private(set) var currentPath: String?
+
+    var isLoaded: Bool {
+        stateLock.lock()
+        let value = (ctx != nil)
+        stateLock.unlock()
+        return value
+    }
+
+    /// A15 六个核心，留两个给系统，避免整机卡顿。
+    static func recommendedThreads() -> Int32 {
+        let n = ProcessInfo.processInfo.activeProcessorCount
+        let usable = max(2, min(6, n - 2))
+        return Int32(usable)
+    }
+
+    // MARK: - 生命周期
+
+    func loadAsync(url: URL, threads: Int32, completion: @escaping (Error?) -> Void) {
+        queue.async {
+            var result: Error?
+            do {
+                try self.loadSync(url: url, threads: threads)
+            } catch {
+                result = error
+            }
+            DispatchQueue.main.async { completion(result) }
+        }
+    }
+
+    private func loadSync(url: URL, threads: Int32) throws {
+        unloadSync()
+
+        // 先用全部层走 GPU（Metal），失败再退回纯 CPU。
+        var loadedModel = loadModel(path: url.path, gpuLayers: 999)
+        if loadedModel == nil {
+            loadedModel = loadModel(path: url.path, gpuLayers: 0)
+        }
+        guard let modelPtr = loadedModel else {
+            throw LlamaEngineError.modelLoadFailed(url.lastPathComponent)
+        }
+
+        guard let vocabPtr = llama_model_get_vocab(modelPtr) else {
+            llama_model_free(modelPtr)
+            throw LlamaEngineError.modelLoadFailed(url.lastPathComponent)
+        }
+
+        var cparams = llama_context_default_params()
+        cparams.n_ctx = UInt32(nCtxValue)
+        cparams.n_batch = 512
+        cparams.n_ubatch = 512
+        cparams.n_threads = threads
+        cparams.n_threads_batch = threads
+        cparams.type_k = GGML_TYPE_Q8_0
+        cparams.type_v = GGML_TYPE_Q8_0
+
+        var contextPtr = llama_init_from_model(modelPtr, cparams)
+        if contextPtr == nil {
+            // GPU 路径可能因为显存不足失败，退回 CPU 重建。
+            llama_model_free(modelPtr)
+            guard let cpuModel = loadModel(path: url.path, gpuLayers: 0) else {
+                throw LlamaEngineError.contextCreateFailed
+            }
+            guard let cpuVocab = llama_model_get_vocab(cpuModel) else {
+                llama_model_free(cpuModel)
+                throw LlamaEngineError.contextCreateFailed
+            }
+            contextPtr = llama_init_from_model(cpuModel, cparams)
+            guard let finalCtx = contextPtr else {
+                llama_model_free(cpuModel)
+                throw LlamaEngineError.contextCreateFailed
+            }
+            stateLock.lock()
+            model = cpuModel
+            vocab = cpuVocab
+            ctx = finalCtx
+            currentPath = url.path
+            stateLock.unlock()
+            return
+        }
+
+        stateLock.lock()
+        model = modelPtr
+        vocab = vocabPtr
+        ctx = contextPtr
+        currentPath = url.path
+        stateLock.unlock()
+    }
+
+    private func loadModel(path: String, gpuLayers: Int32) -> OpaquePointer? {
+        _ = LlamaRuntime.isLinked
+        var mparams = llama_model_default_params()
+        mparams.n_gpu_layers = gpuLayers
+        let loaded = path.withCString { cpath -> OpaquePointer? in
+            llama_model_load_from_file(cpath, mparams)
+        }
+        return loaded
+    }
+
+    func unload() {
+        queue.async {
+            self.unloadSync()
+        }
+    }
+
+    private func unloadSync() {
+        stateLock.lock()
+        let oldCtx = ctx
+        let oldModel = model
+        ctx = nil
+        model = nil
+        vocab = nil
+        currentPath = nil
+        stateLock.unlock()
+
+        if let c = oldCtx { llama_free(c) }
+        if let m = oldModel { llama_model_free(m) }
+    }
+
+    func cancelGeneration() {
+        stateLock.lock()
+        cancelFlag = true
+        stateLock.unlock()
+    }
+
+    private var isCancelled: Bool {
+        stateLock.lock()
+        let value = cancelFlag
+        stateLock.unlock()
+        return value
+    }
+
+    func describeModel() -> String {
+        stateLock.lock()
+        let m = model
+        stateLock.unlock()
+        guard let modelPtr = m else { return "未加载" }
+
+        var buf = [CChar](repeating: 0, count: 256)
+        let n = buf.withUnsafeMutableBufferPointer { p in
+            llama_model_desc(modelPtr, p.baseAddress, 256)
+        }
+        let desc = n > 0 ? String(cString: buf) : "GGUF 模型"
+        let size = llama_model_size(modelPtr)
+        let params = llama_model_n_params(modelPtr)
+        let sizeText = ByteCountFormatter.string(fromByteCount: Int64(size), countStyle: .file)
+        let paramText = String(format: "%.2f", Double(params) / 1_000_000_000.0)
+        return desc + " · " + sizeText + " · " + paramText + "B 参数"
+    }
+
+    // MARK: - 生成
+
+    /// 单轮流式生成。onToken 逐片回调，onDone 收尾给出全文。
+    func generate(prompt: String,
+                  maxTokens: Int,
+                  temperature: Float,
+                  topK: Int32,
+                  topP: Float,
+                  onToken: @escaping (String) -> Void,
+                  onDone: @escaping (String) -> Void,
+                  onError: @escaping (Error) -> Void) {
+
+        queue.async {
+            self.stateLock.lock()
+            self.cancelFlag = false
+            let localCtx = self.ctx
+            let localVocab = self.vocab
+            let limit = Int(self.nCtxValue)
+            self.stateLock.unlock()
+
+            guard let contextPtr = localCtx, let vocabPtr = localVocab else {
+                DispatchQueue.main.async { onError(LlamaEngineError.notLoaded) }
+                return
+            }
+
+            var allTokens = self.tokenize(prompt, vocab: vocabPtr, addSpecial: true)
+            if allTokens.isEmpty {
+                DispatchQueue.main.async { onError(LlamaEngineError.decodeFailed(-1)) }
+                return
+            }
+
+            // 提示词过长时保留尾部（最近的对话），把开头切掉。
+            let budget = limit - maxTokens - 8
+            if budget > 0 && allTokens.count > budget {
+                allTokens = Array(allTokens.suffix(budget))
+            }
+
+            var index = 0
+            while index < allTokens.count {
+                if self.isCancelled { break }
+                let end = min(index + 512, allTokens.count)
+                var chunk = Array(allTokens[index..<end])
+                let rc: Int32 = chunk.withUnsafeMutableBufferPointer { buf -> Int32 in
+                    guard let base = buf.baseAddress else { return -1 }
+                    let batch = llama_batch_get_one(base, Int32(buf.count))
+                    return llama_decode(contextPtr, batch)
+                }
+                if rc != 0 {
+                    DispatchQueue.main.async { onError(LlamaEngineError.decodeFailed(rc)) }
+                    return
+                }
+                index = end
+            }
+
+            let sparams = llama_sampler_chain_default_params()
+            guard let chain = llama_sampler_chain_init(sparams) else {
+                DispatchQueue.main.async { onError(LlamaEngineError.decodeFailed(-2)) }
+                return
+            }
+            llama_sampler_chain_add(chain, llama_sampler_init_top_k(topK))
+            llama_sampler_chain_add(chain, llama_sampler_init_top_p(topP, 1))
+            llama_sampler_chain_add(chain, llama_sampler_init_temp(temperature))
+            llama_sampler_chain_add(chain, llama_sampler_init_dist(UInt32.random(in: 0...UInt32.max)))
+            defer { llama_sampler_free(chain) }
+
+            var output = ""
+            var pendingBytes: [UInt8] = []
+            var generated = 0
+            var occupied = allTokens.count
+
+            while generated < maxTokens {
+                if self.isCancelled { break }
+                if occupied >= limit - 1 { break }
+
+                let tokenID = llama_sampler_sample(chain, contextPtr, -1)
+                if llama_vocab_is_eog(vocabPtr, tokenID) { break }
+                llama_sampler_accept(chain, tokenID)
+
+                let bytes = self.pieceBytes(token: tokenID, vocab: vocabPtr)
+                pendingBytes.append(contentsOf: bytes)
+
+                if let text = String(bytes: pendingBytes, encoding: .utf8) {
+                    pendingBytes.removeAll()
+                    if !text.isEmpty {
+                        output += text
+                        DispatchQueue.main.async { onToken(text) }
+                    }
+                } else if pendingBytes.count > 8 {
+                    // 卡住的非法字节，按替换字符吐出去，别让界面停住。
+                    let text = String(decoding: pendingBytes, as: UTF8.self)
+                    pendingBytes.removeAll()
+                    output += text
+                    DispatchQueue.main.async { onToken(text) }
+                }
+
+                var next = [tokenID]
+                let rc: Int32 = next.withUnsafeMutableBufferPointer { buf -> Int32 in
+                    guard let base = buf.baseAddress else { return -1 }
+                    let batch = llama_batch_get_one(base, 1)
+                    return llama_decode(contextPtr, batch)
+                }
+                if rc != 0 { break }
+
+                generated += 1
+                occupied += 1
+            }
+
+            let finalText = output
+            DispatchQueue.main.async { onDone(finalText) }
+        }
+    }
+
+    // MARK: - 编解码
+
+    private func tokenize(_ text: String, vocab: OpaquePointer, addSpecial: Bool) -> [llama_token] {
+        var cText = Array(text.utf8CString)
+        if cText.isEmpty { return [] }
+        let textLength = Int32(cText.count - 1)
+        var capacity = cText.count + 32
+        var tokens = [llama_token](repeating: 0, count: capacity)
+        var produced: Int32 = 0
+
+        cText.withUnsafeBufferPointer { src in
+            tokens.withUnsafeMutableBufferPointer { dst in
+                produced = llama_tokenize(vocab,
+                                          src.baseAddress,
+                                          textLength,
+                                          dst.baseAddress,
+                                          Int32(capacity),
+                                          addSpecial,
+                                          true)
+            }
+        }
+
+        if produced < 0 {
+            capacity = Int(-produced) + 8
+            tokens = [llama_token](repeating: 0, count: capacity)
+            cText.withUnsafeBufferPointer { src in
+                tokens.withUnsafeMutableBufferPointer { dst in
+                    produced = llama_tokenize(vocab,
+                                              src.baseAddress,
+                                              textLength,
+                                              dst.baseAddress,
+                                              Int32(capacity),
+                                              addSpecial,
+                                              true)
+                }
+            }
+        }
+
+        if produced <= 0 { return [] }
+        return Array(tokens.prefix(Int(produced)))
+    }
+
+    private func pieceBytes(token: llama_token, vocab: OpaquePointer) -> [UInt8] {
+        var buf = [CChar](repeating: 0, count: 512)
+        let n = buf.withUnsafeMutableBufferPointer { p -> Int32 in
+            llama_token_to_piece(vocab, token, p.baseAddress, 512, 0, false)
+        }
+        if n <= 0 { return [] }
+        return buf.prefix(Int(n)).map { UInt8(bitPattern: $0) }
+    }
+}
