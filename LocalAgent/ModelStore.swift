@@ -409,8 +409,8 @@ extension ModelDownloader: URLSessionDataDelegate {
                 incompleteRetries += 1
                 try? handle?.close()
                 handle = nil
-                session?.invalidateAndCancel()
-                session = nil
+                self.session?.invalidateAndCancel()
+                self.session = nil
                 beginMirror()
                 return
             }
