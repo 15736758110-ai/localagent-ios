@@ -365,7 +365,7 @@ final class LlamaEngine {
                 occupied += 1
             }
 
-            let finalText = stripThink(output)
+            let finalText = self.stripThink(output)
             DispatchQueue.main.async { onDone(finalText) }
         }
     }
