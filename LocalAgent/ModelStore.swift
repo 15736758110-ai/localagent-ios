@@ -606,7 +606,7 @@ final class LocalModelStore: ObservableObject {
         var diskResult: [DiskFile] = []
         let fm = FileManager.default
         let base = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
-        let keys: [URLResourceKey] = [.fileSizeKey]
+        let keys: Set<URLResourceKey> = [.fileSizeKey]
 
         // 递归扫 Documents：模型可能在 Models 子目录，也可能被手动放到根目录；
         // 同时把 .part 半成品列出来，方便判断文件到底落在哪、下了多少。
