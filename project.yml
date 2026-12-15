@@ -5,6 +5,11 @@ options:
     iOS: "16.0"
   createIntermediateGroups: true
 
+packages:
+  LlamaCpp:
+    url: https://github.com/ggml-org/llama.cpp
+    branch: master
+
 settings:
   base:
     SWIFT_VERSION: "5.0"
@@ -19,6 +24,9 @@ targets:
       - path: LocalAgent
         excludes:
           - "Info.plist"
+    dependencies:
+      - package: LlamaCpp
+        product: llama
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.localagent.app
