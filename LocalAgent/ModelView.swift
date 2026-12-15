@@ -221,7 +221,9 @@ struct ModelView: View {
     }
 
     private func alreadyInstalled(_ entry: ModelEntry) -> Bool {
-        store.installed.contains { $0.url.lastPathComponent == entry.fileName }
+        store.installed.contains {
+            LocalModelStore.normalizedGGUFName($0.url.lastPathComponent) == entry.fileName
+        }
     }
 
     private func isActiveDownload(_ entry: ModelEntry) -> Bool {

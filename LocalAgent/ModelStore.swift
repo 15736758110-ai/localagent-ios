@@ -596,6 +596,47 @@ final class LocalModelStore: ObservableObject {
         return base.appendingPathComponent("Models", isDirectory: true)
     }
 
+    /// iOS「文件」App 重复拷入会给文件名追加 ` 2`、` 3` 这类序号，扩展名随之变成数字。
+    /// 这里把 `xxx.gguf 2` 还原成 `xxx.gguf`；不是 GGUF 的返回 nil。
+    static func normalizedGGUFName(_ component: String) -> String? {
+        let lower = component.lowercased()
+        if lower.hasSuffix(".gguf") {
+            return component
+        }
+        guard let markerRange = component.range(of: ".gguf", options: .caseInsensitive) else {
+            return nil
+        }
+        let after = component[markerRange.upperBound...]
+        let trimmed = after.trimmingCharacters(in: .whitespaces)
+        guard let seq = Int(trimmed), trimmed == String(seq) else {
+            return nil
+        }
+        return String(component[..<markerRange.upperBound])
+    }
+
+    /// 把带重复序号的 GGUF 副本挪回 Models 目录并改回规范文件名；规范名已存在时不覆盖。
+    private func repairDuplicates() {
+        let fm = FileManager.default
+        let base = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+        let modelsDir = LocalModelStore.modelsDirectory
+        try? fm.createDirectory(at: modelsDir, withIntermediateDirectories: true)
+        guard let enumerator = fm.enumerator(at: base, includingPropertiesForKeys: [],
+                                             options: [.skipsHiddenFiles]) else { return }
+        for case let url as URL in enumerator {
+            guard fm.fileExists(atPath: url.path) else { continue }
+            let attrs = try? fm.attributesOfItem(atPath: url.path)
+            let fileType = attrs?[.type] as? FileAttributeType
+            guard fileType != .typeDirectory else { continue }
+            guard let normalized = LocalModelStore.normalizedGGUFName(url.lastPathComponent) else {
+                continue
+            }
+            let target = modelsDir.appendingPathComponent(normalized)
+            guard url != target else { continue }
+            guard !fm.fileExists(atPath: target.path) else { continue }
+            try? fm.moveItem(at: url, to: target)
+        }
+    }
+
     init() {
         refresh()
         // 后台下载完成（包括 App 被杀后由系统唤醒的那次）要在这里落地：刷新列表并自动加载。
@@ -610,6 +651,7 @@ final class LocalModelStore: ObservableObject {
     }
 
     func refresh() {
+        repairDuplicates()
         var installedResult: [InstalledModel] = []
         var diskResult: [DiskFile] = []
         let fm = FileManager.default
@@ -642,7 +684,7 @@ final class LocalModelStore: ObservableObject {
                                            isDirectory: isDir,
                                            isSymlink: isSymlink))
                 // 只把普通文件当模型，目录和软链不进已安装列表。
-                if !isDir, !isSymlink, url.pathExtension.lowercased() == "gguf" {
+                if !isDir, !isSymlink, LocalModelStore.normalizedGGUFName(url.lastPathComponent) != nil {
                     let info = try? GGUFInspector.inspect(url: url)
                     installedResult.append(InstalledModel(url: url, bytes: Int64(size), info: info))
                 }
@@ -723,7 +765,8 @@ final class LocalModelStore: ObservableObject {
 
         // 加载前先核对文件大小：下载不完整时 llama 只会报笼统的加载失败，
         // 这里先给出明确结论，并且不自动删除文件，让主人自己决定重下。
-        let expectedSize = ModelCatalog.entries.first(where: { $0.fileName == resolved.lastPathComponent })?.approxBytes ?? 0
+        let normalizedName = LocalModelStore.normalizedGGUFName(resolved.lastPathComponent) ?? resolved.lastPathComponent
+        let expectedSize = ModelCatalog.entries.first(where: { $0.fileName == normalizedName })?.approxBytes ?? 0
         if expectedSize > 0, actualSize != expectedSize {
             DispatchQueue.main.async {
                 self.isLoadingModel = false
@@ -766,6 +809,6 @@ final class LocalModelStore: ObservableObject {
                                                       options: [.skipsHiddenFiles]) else {
             return []
         }
-        return items.filter { $0.pathExtension.lowercased() == "gguf" }
+        return items.filter { LocalModelStore.normalizedGGUFName($0.lastPathComponent) != nil }
     }
 }
