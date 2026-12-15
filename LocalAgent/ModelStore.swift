@@ -30,10 +30,11 @@ enum ModelCatalog {
             title: "Qwen3 1.7B（Q4_K_M）",
             fileName: "Qwen3-1.7B-Q4_K_M.gguf",
             mirrors: [
+                "https://modelscope.cn/models/ggml-org/Qwen3-1.7B-GGUF/resolve/master/Qwen3-1.7B-Q4_K_M.gguf",
                 "https://hf-mirror.com/unsloth/Qwen3-1.7B-GGUF/resolve/main/Qwen3-1.7B-Q4_K_M.gguf",
                 "https://huggingface.co/unsloth/Qwen3-1.7B-GGUF/resolve/main/Qwen3-1.7B-Q4_K_M.gguf"
             ],
-            approxBytes: 1_107_409_472,
+            approxBytes: 1_282_439_264,
             note: "推荐：6GB 内存可跑，能推理，也能做单步工具调用"
         ),
         ModelEntry(
@@ -41,10 +42,11 @@ enum ModelCatalog {
             title: "Qwen3 0.6B（Q8_0）",
             fileName: "Qwen3-0.6B-Q8_0.gguf",
             mirrors: [
+                "https://modelscope.cn/models/Qwen/Qwen3-0.6B-GGUF/resolve/master/Qwen3-0.6B-Q8_0.gguf",
                 "https://hf-mirror.com/unsloth/Qwen3-0.6B-GGUF/resolve/main/Qwen3-0.6B-Q8_0.gguf",
                 "https://huggingface.co/unsloth/Qwen3-0.6B-GGUF/resolve/main/Qwen3-0.6B-Q8_0.gguf"
             ],
-            approxBytes: 639_447_744,
+            approxBytes: 639_446_688,
             note: "最小可用：出字快、占内存少，逻辑能力弱，适合先验证链路"
         )
     ]
