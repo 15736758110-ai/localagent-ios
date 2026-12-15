@@ -277,6 +277,8 @@ final class LocalModelStore: ObservableObject {
     @Published private(set) var isLoadingModel = false
     @Published private(set) var loadedName: String?
     @Published private(set) var engineError: String?
+    /// grammar 约束采样是否真的可用，用真实词表试建采样器得到的结论。
+    @Published private(set) var grammarReady: Bool?
 
     let downloader = ModelDownloader()
     let engine = LlamaEngine()
@@ -337,6 +339,7 @@ final class LocalModelStore: ObservableObject {
                     self.loadedName = nil
                 } else {
                     self.loadedName = self.engine.describeModel()
+                    self.grammarReady = self.engine.checkGrammar(AgentGrammar.json)
                 }
             }
         }

@@ -158,6 +158,23 @@ final class LlamaEngine {
         stateLock.unlock()
     }
 
+    /// 自检：拿真实词表试建一个 grammar 采样器，能建出来才说明约束采样可用。
+    func checkGrammar(_ grammar: String) -> Bool {
+        stateLock.lock()
+        let localVocab = vocab
+        stateLock.unlock()
+        guard let vocabPtr = localVocab else { return false }
+
+        let sampler = grammar.withCString { grammarCString in
+            "root".withCString { rootCString in
+                llama_sampler_init_grammar(vocabPtr, grammarCString, rootCString)
+            }
+        }
+        guard let sampler = sampler else { return false }
+        llama_sampler_free(sampler)
+        return true
+    }
+
     private var isCancelled: Bool {
         stateLock.lock()
         let value = cancelFlag

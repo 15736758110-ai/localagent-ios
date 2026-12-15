@@ -53,6 +53,7 @@ struct ModelView: View {
                 Section(header: Text("运行状态")) {
                     StatusRow(title: "推理内核", detail: LlamaRuntime.isLinked ? "llama.cpp 已链接" : "未链接")
                     StatusRow(title: "当前模型", detail: store.loadedName ?? (store.isLoadingModel ? "加载中…" : "未加载"))
+                    StatusRow(title: "Agent 语法约束", detail: grammarStatus)
                     if let error = store.engineError {
                         Text(error)
                             .font(.caption)
@@ -161,6 +162,11 @@ struct ModelView: View {
             }
         }
         .padding(.vertical, 2)
+    }
+
+    private var grammarStatus: String {
+        guard let ready = store.grammarReady else { return "待模型加载" }
+        return ready ? "可用（JSON 已锁定）" : "不可用，会降级成自由输出"
     }
 
     private func alreadyInstalled(_ entry: ModelEntry) -> Bool {
