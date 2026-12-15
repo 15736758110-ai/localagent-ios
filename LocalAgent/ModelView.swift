@@ -99,12 +99,12 @@ struct ModelView: View {
                     .foregroundColor(.secondary)
             }
 
-            if downloader.isDownloading {
+            if isActiveDownload(entry) {
                 ProgressView(value: downloader.progress)
                 Text(downloader.statusText)
                     .font(.caption2)
                     .foregroundColor(.secondary)
-                Button("取消下载") {
+                Button("暂停（保留进度）") {
                     downloader.cancel()
                 }
                 .font(.caption)
@@ -114,11 +114,27 @@ struct ModelView: View {
                     .font(.caption)
                     .foregroundColor(.green)
             } else {
-                Button("下载") {
-                    store.download(entry)
+                if store.partialBytes(for: entry) > 0 {
+                    Text("有半成品 " + ByteCountFormatter.string(fromByteCount: store.partialBytes(for: entry), countStyle: .file) + "，点继续接着下")
+                        .font(.caption2)
+                        .foregroundColor(.orange)
                 }
-                .font(.caption)
-                if let error = downloader.errorText {
+                HStack(spacing: 14) {
+                    Button(store.partialBytes(for: entry) > 0 ? "继续下载" : "下载") {
+                        store.download(entry)
+                    }
+                    .font(.caption)
+                    .disabled(downloader.isDownloading)
+
+                    if store.partialBytes(for: entry) > 0 {
+                        Button("丢掉半成品") {
+                            store.discardPartial(entry)
+                        }
+                        .font(.caption)
+                        .foregroundColor(.red)
+                    }
+                }
+                if !downloader.isDownloading, let error = downloader.errorText {
                     Text(error)
                         .font(.caption2)
                         .foregroundColor(.red)
@@ -171,6 +187,10 @@ struct ModelView: View {
 
     private func alreadyInstalled(_ entry: ModelEntry) -> Bool {
         store.installed.contains { $0.url.lastPathComponent == entry.fileName }
+    }
+
+    private func isActiveDownload(_ entry: ModelEntry) -> Bool {
+        downloader.isDownloading && downloader.activeEntryID == entry.id
     }
 
     private func startCustomDownload() {
