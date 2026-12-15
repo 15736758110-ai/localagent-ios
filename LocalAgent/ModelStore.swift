@@ -64,11 +64,15 @@ struct InstalledModel: Identifiable {
     let url: URL
     let bytes: Int64
     let info: GGUFInfo?
+    /// 还原序号后的规范文件名，如 Qwen3-0.6B-Q8_0.gguf。
+    let normalizedName: String
+    /// 是否为重名副本（文件名带 ` 2`、` 3` 序号）。
+    let isDuplicate: Bool
 
     var id: String { url.path }
 
     var displayName: String {
-        let base = url.deletingPathExtension().lastPathComponent
+        let base = (normalizedName as NSString).deletingPathExtension
         if let arch = info?.architecture, let q = info?.quantization {
             return base + "（" + arch + " / " + q + "）"
         }
@@ -684,13 +688,24 @@ final class LocalModelStore: ObservableObject {
                                            isDirectory: isDir,
                                            isSymlink: isSymlink))
                 // 只把普通文件当模型，目录和软链不进已安装列表。
-                if !isDir, !isSymlink, LocalModelStore.normalizedGGUFName(url.lastPathComponent) != nil {
+                if !isDir, !isSymlink,
+                   let normalized = LocalModelStore.normalizedGGUFName(url.lastPathComponent) {
                     let info = try? GGUFInspector.inspect(url: url)
-                    installedResult.append(InstalledModel(url: url, bytes: Int64(size), info: info))
+                    let duplicate = url.lastPathComponent != normalized
+                    let model = InstalledModel(url: url,
+                                               bytes: Int64(size),
+                                               info: info,
+                                               normalizedName: normalized,
+                                               isDuplicate: duplicate)
+                    // 同名副本保留在列表里并标注，方便手动删除回收空间；规范文件排在前面。
+                    installedResult.append(model)
                 }
             }
         }
-        installedResult.sort { $0.url.lastPathComponent < $1.url.lastPathComponent }
+        installedResult.sort { a, b in
+            if a.isDuplicate != b.isDuplicate { return !a.isDuplicate }
+            return a.url.lastPathComponent < b.url.lastPathComponent
+        }
         diskResult.sort { $0.relative < $1.relative }
         installed = installedResult
         diskFiles = diskResult

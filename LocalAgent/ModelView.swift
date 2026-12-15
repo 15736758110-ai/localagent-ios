@@ -181,7 +181,11 @@ struct ModelView: View {
                 Text(model.sizeText)
                     .font(.caption2)
                     .foregroundColor(.secondary)
-                if let info = model.info {
+                if model.isDuplicate {
+                    Text("重复副本，可删除")
+                        .font(.caption2)
+                        .foregroundColor(.orange)
+                } else if let info = model.info {
                     Text(info.oneLineSummary)
                         .font(.caption2)
                         .foregroundColor(.secondary)
