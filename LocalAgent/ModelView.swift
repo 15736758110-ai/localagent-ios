@@ -202,11 +202,22 @@ struct ModelView: View {
                 .font(.caption)
                 .disabled(store.isLoadingModel)
 
+                Button("自检") {
+                    store.preflight(model)
+                }
+                .font(.caption)
+
                 Button("删除") {
                     store.delete(model)
                 }
                 .font(.caption)
                 .foregroundColor(.red)
+            }
+            if let report = store.preflightReport {
+                Text(report)
+                    .font(.caption2)
+                    .foregroundColor(.orange)
+                    .lineLimit(4)
             }
             if store.isLoadingModel {
                 ProgressView()

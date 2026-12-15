@@ -1,5 +1,6 @@
 import Foundation
 import Combine
+import Darwin
 
 /// 可下载的模型条目。只放经过验证、手机端真能跑起来的。
 struct ModelEntry: Identifiable {
@@ -586,6 +587,8 @@ final class LocalModelStore: ObservableObject {
     @Published private(set) var isLoadingModel = false
     @Published private(set) var loadedName: String?
     @Published private(set) var engineError: String?
+    /// 最近一次 POSIX 自检结果（fopen / 文件头），直接显示在模型页便于截图定位。
+    @Published var preflightReport: String?
     /// grammar 约束采样是否真的可用，用真实词表试建采样器得到的结论。
     @Published private(set) var grammarReady: Bool?
     /// 因为系统内存告警被动卸载过模型，界面提示一句。
@@ -749,6 +752,41 @@ final class LocalModelStore: ObservableObject {
         try? FileManager.default.removeItem(at: destination(for: entry).appendingPathExtension("part"))
     }
 
+    /// 绕过 FileManager，直接用 POSIX fopen 试开文件并读文件头。
+    /// FileManager 能看到、但 fopen 打不开时，就能把真实 errno 和头字节留在屏幕上。
+    func preflight(_ model: InstalledModel) {
+        preflightReport = preflightOpen(model.url)
+    }
+
+    private func preflightOpen(_ url: URL) -> String {
+        let fm = FileManager.default
+        let resolved = url.resolvingSymlinksInPath()
+        var report: [String] = []
+        let path = resolved.path
+        report.append("路径: \(path)")
+        report.append("fileExists: \(fm.fileExists(atPath: path))")
+        if let attrs = try? fm.attributesOfItem(atPath: path) {
+            let size = (attrs[.size] as? NSNumber)?.int64Value ?? 0
+            let type = attrs[.type] as? FileAttributeType
+            report.append("大小: \(size) 字节")
+            report.append("类型: \(type == .typeDirectory ? "目录" : "普通文件")")
+        } else {
+            report.append("读属性失败")
+        }
+        errno = 0
+        guard let fp = fopen(path, "rb") else {
+            report.append("fopen 失败 errno=\(errno) \(String(cString: strerror(errno)))")
+            return report.joined(separator: "；")
+        }
+        var buf = [UInt8](repeating: 0, count: 4)
+        let read = fread(&buf, 1, 4, fp)
+        fclose(fp)
+        let hex = buf.map { String(format: "%02x", $0) }.joined(separator: " ")
+        let ascii = String(bytes: buf, encoding: .ascii) ?? "?"
+        report.append("fopen 成功，读到 \(read) 字节，头 4 字节: \(hex)（\(ascii)）")
+        return report.joined(separator: "；")
+    }
+
     func load(model: URL) {
         isLoadingModel = true
         engineError = nil
@@ -786,6 +824,18 @@ final class LocalModelStore: ObservableObject {
             DispatchQueue.main.async {
                 self.isLoadingModel = false
                 self.engineError = "文件大小不符：实际 \(actualSize) 字节，应为 \(expectedSize) 字节，可能下载不完整；可点删除后重新下载"
+            }
+            return
+        }
+
+        // 加载前先用 POSIX 自检：FileManager 看得到不代表 fopen 能打开，
+        // 这里把 errno 和文件头字节留到屏幕上，避免内核只回一句笼统的失败。
+        let report = preflightOpen(resolved)
+        preflightReport = report
+        if report.contains("fopen 失败") {
+            DispatchQueue.main.async {
+                self.isLoadingModel = false
+                self.engineError = "自检未通过：" + report
             }
             return
         }
