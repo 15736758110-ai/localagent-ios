@@ -86,8 +86,8 @@ final class LlamaEngine {
         cparams.n_ubatch = 512
         cparams.n_threads = threads
         cparams.n_threads_batch = threads
-        cparams.type_k = GGML_TYPE_Q8_0
-        cparams.type_v = GGML_TYPE_Q8_0
+        // 不用量化 KV：V cache 量化要求开 Flash Attention，CPU 回退路径上会直接初始化失败，
+        // 用 F16 换稳定性，2048 上下文常驻约 230MB。
 
         var contextPtr = llama_init_from_model(modelPtr, cparams)
         if contextPtr == nil {

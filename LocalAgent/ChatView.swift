@@ -217,16 +217,21 @@ struct ChatView: View {
     /// Qwen3 用 ChatML 模板，这里手写，避免依赖 llama_chat_apply_template 的行为差异。
     private func buildPrompt() -> String {
         var prompt = ""
-        let system = deepThinking ? systemPrompt : systemPrompt + " /no_think"
-        prompt += "<|im_start|>system\n" + system + "<|im_end|>\n"
+        prompt += "<|im_start|>system\n" + systemPrompt + "<|im_end|>\n"
 
         // 只带最近 8 轮，控制上下文长度。
-        let recent = messages.suffix(16)
+        let recent = Array(messages.suffix(16))
+        let lastUserID = recent.last(where: { $0.role == .user })?.id
         for message in recent {
             if message.isStreaming { continue }
             if message.text.isEmpty { continue }
             let role = message.role == .user ? "user" : "assistant"
-            prompt += "<|im_start|>" + role + "\n" + message.text + "<|im_end|>\n"
+            var content = message.text
+            // Qwen3 的关闭思考开关要挂在用户消息末尾，写在 system 里不生效。
+            if !deepThinking && message.id == lastUserID {
+                content += " /no_think"
+            }
+            prompt += "<|im_start|>" + role + "\n" + content + "<|im_end|>\n"
         }
         prompt += "<|im_start|>assistant\n"
         return prompt
