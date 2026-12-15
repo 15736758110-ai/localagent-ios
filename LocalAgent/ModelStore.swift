@@ -48,77 +48,6 @@ enum ModelCatalog {
             note: "最小可用：出字快、占内存少，逻辑能力弱，适合先验证链路"
         )
     ]
-}
-
-/// 已落在沙盒里的模型文件。
-struct InstalledModel: Identifiable {
-    let url: URL
-    let bytes: Int64
-    let info: GGUFInfo?
-
-    var id: String { url.path }
-
-    var displayName: String {
-        let base = url.deletingPathExtension().lastPathComponent
-        if let arch = info?.architecture, let q = info?.quantization {
-            return base + "（" + arch + " / " + q + "）"
-        }
-        return base
-    }
-
-    var sizeText: String {
-        ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file)
-    }
-}
-
-
-/// 可下载的模型条目。只放经过验证、手机端真能跑起来的。
-struct ModelEntry: Identifiable {
-    let id: String
-    let title: String
-    let fileName: String
-    let mirrors: [String]
-    let approxBytes: Int64
-    let note: String
-
-    var urls: [URL] {
-        mirrors.compactMap { URL(string: $0) }
-    }
-
-    /// 只取主机名，用来在界面上说明当前在从哪个源下。
-    var mirrorHosts: [String] {
-        urls.map { $0.host ?? "未知源" }
-    }
-}
-
-enum ModelCatalog {
-
-    /// hf-mirror.com 放第一位：国内直连可达，支持 Range 断点续传，实测取到的是原始 GGUF 字节。
-    /// huggingface.co 只作最后兜底（国内多数网络解析不了这个域名）。
-    static let entries: [ModelEntry] = [
-        ModelEntry(
-            id: "qwen3-1.7b-q4km",
-            title: "Qwen3 1.7B（Q4_K_M）",
-            fileName: "Qwen3-1.7B-Q4_K_M.gguf",
-            mirrors: [
-                "https://hf-mirror.com/unsloth/Qwen3-1.7B-GGUF/resolve/main/Qwen3-1.7B-Q4_K_M.gguf",
-                "https://huggingface.co/unsloth/Qwen3-1.7B-GGUF/resolve/main/Qwen3-1.7B-Q4_K_M.gguf"
-            ],
-            approxBytes: 1_107_409_472,
-            note: "推荐：6GB 内存可跑，能推理，也能做单步工具调用"
-        ),
-        ModelEntry(
-            id: "qwen3-0.6b-q8",
-            title: "Qwen3 0.6B（Q8_0）",
-            fileName: "Qwen3-0.6B-Q8_0.gguf",
-            mirrors: [
-                "https://hf-mirror.com/unsloth/Qwen3-0.6B-GGUF/resolve/main/Qwen3-0.6B-Q8_0.gguf",
-                "https://huggingface.co/unsloth/Qwen3-0.6B-GGUF/resolve/main/Qwen3-0.6B-Q8_0.gguf"
-            ],
-            approxBytes: 639_447_744,
-            note: "最小可用：出字快、占内存少，逻辑能力弱，适合先验证链路"
-        )
-    ]
 
     static func entry(withID id: String) -> ModelEntry? {
         for entry in entries where entry.id == id {
@@ -148,6 +77,7 @@ struct InstalledModel: Identifiable {
         ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file)
     }
 }
+
 
 /// 后台可续的模型下载器。
 ///
