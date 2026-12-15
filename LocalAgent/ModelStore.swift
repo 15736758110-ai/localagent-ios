@@ -86,9 +86,17 @@ struct DiskFile: Identifiable {
     let name: String
     let relative: String
     let bytes: Int64
+    let isDirectory: Bool
+    let isSymlink: Bool
 
     var sizeText: String {
         ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file)
+    }
+
+    var kindText: String {
+        if isSymlink { return "替身/软链" }
+        if isDirectory { return "目录" }
+        return "文件"
     }
 }
 
@@ -606,6 +614,8 @@ final class LocalModelStore: ObservableObject {
         var diskResult: [DiskFile] = []
         let fm = FileManager.default
         let base = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+        let basePath = base.standardizedFileURL.path
+
         // 递归扫 Documents：模型可能在 Models 子目录，也可能被手动放到根目录；
         // 同时把 .part 半成品列出来，方便判断文件到底落在哪、下了多少。
         if let enumerator = fm.enumerator(at: base,
@@ -613,13 +623,26 @@ final class LocalModelStore: ObservableObject {
                                           options: [.skipsHiddenFiles]) {
             for case let url as URL in enumerator {
                 guard fm.fileExists(atPath: url.path) else { continue }
-                let size = (try? fm.attributesOfItem(atPath: url.path)[.size] as? NSNumber)?.int64Value ?? 0
-                let rel = url.path.replacingOccurrences(of: base.path + "/", with: "")
+                let attrs = try? fm.attributesOfItem(atPath: url.path)
+                let size = (attrs?[.size] as? NSNumber)?.int64Value ?? 0
+                let fileType = attrs?[.type] as? FileAttributeType
+                let isDir = fileType == .typeDirectory
+                let isSymlink = (attrs?[.isSymbolicLink] as? NSNumber)?.boolValue ?? false
+
+                var rel = url.path
+                if let range = rel.range(of: basePath) {
+                    rel = String(rel[range.upperBound...])
+                }
+                if rel.hasPrefix("/") { rel.removeFirst() }
+
                 diskResult.append(DiskFile(id: url.path,
                                            name: url.lastPathComponent,
                                            relative: rel,
-                                           bytes: Int64(size)))
-                if url.pathExtension.lowercased() == "gguf" {
+                                           bytes: Int64(size),
+                                           isDirectory: isDir,
+                                           isSymlink: isSymlink))
+                // 只把普通文件当模型，目录和软链不进已安装列表。
+                if !isDir, !isSymlink, url.pathExtension.lowercased() == "gguf" {
                     let info = try? GGUFInspector.inspect(url: url)
                     installedResult.append(InstalledModel(url: url, bytes: Int64(size), info: info))
                 }
@@ -674,8 +697,11 @@ final class LocalModelStore: ObservableObject {
         engineError = nil
         autoUnloaded = false
 
+        let fm = FileManager.default
+        let resolved = model.resolvingSymlinksInPath()
+
         // 文件已不在磁盘上（重装/被清理）时，不要把路径丢给 llama 去报“No such file”。
-        guard FileManager.default.fileExists(atPath: model.path) else {
+        guard fm.fileExists(atPath: resolved.path) else {
             refresh()
             DispatchQueue.main.async {
                 self.isLoadingModel = false
@@ -684,10 +710,20 @@ final class LocalModelStore: ObservableObject {
             return
         }
 
+        let attrs = try? fm.attributesOfItem(atPath: resolved.path)
+        let actualSize = (attrs?[.size] as? NSNumber)?.int64Value ?? 0
+        let fileType = attrs?[.type] as? FileAttributeType
+        if fileType == .typeDirectory {
+            DispatchQueue.main.async {
+                self.isLoadingModel = false
+                self.engineError = "选中的是目录，不是模型文件"
+            }
+            return
+        }
+
         // 加载前先核对文件大小：下载不完整时 llama 只会报笼统的加载失败，
         // 这里先给出明确结论，并且不自动删除文件，让主人自己决定重下。
-        let actualSize = (try? FileManager.default.attributesOfItem(atPath: model.path)[.size] as? NSNumber)??.int64Value ?? 0
-        let expectedSize = ModelCatalog.entries.first(where: { $0.fileName == model.lastPathComponent })?.approxBytes ?? 0
+        let expectedSize = ModelCatalog.entries.first(where: { $0.fileName == resolved.lastPathComponent })?.approxBytes ?? 0
         if expectedSize > 0, actualSize != expectedSize {
             DispatchQueue.main.async {
                 self.isLoadingModel = false
@@ -696,7 +732,7 @@ final class LocalModelStore: ObservableObject {
             return
         }
 
-        engine.loadAsync(url: model, threads: LlamaEngine.recommendedThreads()) { error in
+        engine.loadAsync(url: resolved, threads: LlamaEngine.recommendedThreads()) { error in
             DispatchQueue.main.async {
                 self.isLoadingModel = false
                 if let error = error {

@@ -1,4 +1,5 @@
 import Foundation
+import Darwin
 import llama
 
 enum LlamaEngineError: LocalizedError {
@@ -174,8 +175,13 @@ final class LlamaEngine {
         _ = LlamaRuntime.isLinked
         var mparams = llama_model_default_params()
         mparams.n_gpu_layers = gpuLayers
+        errno = 0
         let loaded = path.withCString { cpath -> OpaquePointer? in
             llama_model_load_from_file(cpath, mparams)
+        }
+        if loaded == nil {
+            let reason = String(cString: strerror(errno))
+            EngineLogCapture.shared.append("open errno=\(errno) \(reason)")
         }
         return loaded
     }

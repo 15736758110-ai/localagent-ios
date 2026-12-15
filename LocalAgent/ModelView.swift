@@ -61,9 +61,14 @@ struct ModelView: View {
                                 Text(file.relative)
                                     .font(.caption)
                                     .lineLimit(2)
-                                Text(file.sizeText)
-                                    .font(.caption2)
-                                    .foregroundColor(.secondary)
+                                HStack {
+                                    Text(file.sizeText)
+                                        .font(.caption2)
+                                        .foregroundColor(.secondary)
+                                    Text(file.kindText)
+                                        .font(.caption2)
+                                        .foregroundColor(.orange)
+                                }
                             }
                         }
                     }
