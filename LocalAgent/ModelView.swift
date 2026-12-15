@@ -179,6 +179,13 @@ struct ModelView: View {
                 .font(.caption)
                 .foregroundColor(.red)
             }
+            if store.isLoadingModel {
+                ProgressView()
+                    .progressViewStyle(.linear)
+                Text("正在把模型载入内存，首次较慢，停在本页等待即可")
+                    .font(.caption2)
+                    .foregroundColor(.secondary)
+            }
         }
         .padding(.vertical, 2)
     }
