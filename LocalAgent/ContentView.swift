@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 
 struct ContentView: View {
 
@@ -18,6 +19,9 @@ struct ContentView: View {
                 .tabItem {
                     Label("模型", systemImage: "cpu")
                 }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: UIApplication.didReceiveMemoryWarningNotification)) { _ in
+            store.handleMemoryWarning()
         }
     }
 }

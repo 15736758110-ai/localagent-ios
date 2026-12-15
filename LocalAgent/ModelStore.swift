@@ -434,6 +434,8 @@ final class LocalModelStore: ObservableObject {
     @Published private(set) var engineError: String?
     /// grammar 约束采样是否真的可用，用真实词表试建采样器得到的结论。
     @Published private(set) var grammarReady: Bool?
+    /// 因为系统内存告警被动卸载过模型，界面提示一句。
+    @Published private(set) var autoUnloaded: Bool = false
 
     let downloader = ModelDownloader()
     let engine = LlamaEngine()
@@ -501,6 +503,7 @@ final class LocalModelStore: ObservableObject {
     func load(model: URL) {
         isLoadingModel = true
         engineError = nil
+        autoUnloaded = false
         engine.loadAsync(url: model, threads: LlamaEngine.recommendedThreads()) { error in
             DispatchQueue.main.async {
                 self.isLoadingModel = false
@@ -514,6 +517,16 @@ final class LocalModelStore: ObservableObject {
                 }
             }
         }
+    }
+
+    /// 系统内存告警时主动卸载权重，别等被系统 kill 掉整个 App。
+    func handleMemoryWarning() {
+        guard engine.currentPath != nil else { return }
+        engine.cancelGeneration()
+        engine.unload()
+        loadedName = nil
+        grammarReady = nil
+        autoUnloaded = true
     }
 
     /// 从「文件」App 拷进 Documents 的 GGUF 也会出现在这里。

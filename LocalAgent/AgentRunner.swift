@@ -9,6 +9,8 @@ final class AgentRunner {
     private var stepCount: Int = 0
     private var parseFailures: Int = 0
     private(set) var isRunning: Bool = false
+    /// 当前这一笔日志的 id，用来回填执行结果。
+    private var currentLogID: UUID?
 
     var onAssistantText: ((String) -> Void)?
     var onToolCall: ((AgentToolSpec, [String: String]) -> Void)?
@@ -84,6 +86,7 @@ final class AgentRunner {
 
         guard let decision = AgentDecision.parse(raw) else {
             parseFailures += 1
+            AgentLogStore.shared.recordNote(step: stepCount, note: "输出不是合法 JSON")
             if parseFailures >= 2 {
                 fallbackToChat(reason: "输出不是合法 JSON")
                 return
@@ -95,18 +98,23 @@ final class AgentRunner {
 
         if decision.tool == "final_answer" {
             let text = decision.args["text"] ?? "我想不出该怎么回答。"
+            AgentLogStore.shared.recordNote(step: stepCount, note: "直接回答")
             onAssistantText?(text)
             finish()
             return
         }
 
         guard let tool = AgentToolbox.tool(named: decision.tool) else {
+            AgentLogStore.shared.recordNote(step: stepCount, note: "选了不存在的工具 " + decision.tool)
             scratch += "系统：没有名为 " + decision.tool + " 的工具，请重新选择。\n"
             performStep()
             return
         }
 
         onToolCall?(tool.spec, decision.args)
+        currentLogID = AgentLogStore.shared.recordCall(step: stepCount,
+                                                       tool: tool.spec.name,
+                                                       args: decision.args)
 
         if tool.spec.requiresConfirmation {
             confirm?(tool.spec, decision.args) { [weak self] approved in
@@ -132,10 +140,16 @@ final class AgentRunner {
                 case .success(let message):
                     self.onToolResult?(message)
                     self.scratch += "工具 " + tool.spec.name + " 返回：" + message + "\n"
+                    if let logID = self.currentLogID {
+                        AgentLogStore.shared.recordResult(id: logID, result: message, ok: true)
+                    }
                 case .failure(let error):
                     let message = "失败：" + error.localizedDescription
                     self.onToolResult?(message)
                     self.scratch += "工具 " + tool.spec.name + " 返回：" + message + "\n"
+                    if let logID = self.currentLogID {
+                        AgentLogStore.shared.recordResult(id: logID, result: message, ok: false)
+                    }
                 }
                 self.performStep()
             }
@@ -144,6 +158,7 @@ final class AgentRunner {
 
     /// 决策走不通时，退回纯聊天，至少给用户一个回答。
     private func fallbackToChat(reason: String) {
+        AgentLogStore.shared.recordNote(step: stepCount, note: "降级为聊天：" + reason)
         let prompt = buildChatPrompt()
         engine.generate(prompt: prompt,
                         maxTokens: 400,

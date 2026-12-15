@@ -34,6 +34,7 @@ struct ChatView: View {
     @State private var runner: AgentRunner?
     @State private var pendingConfirm: PendingConfirm?
     @State private var confirmCompletion: ((Bool) -> Void)?
+    @State private var didLoadHistory = false
 
     private let systemPrompt = "你是一个运行在 iPhone 本地的小型智能体，回答简洁、直接，用中文。"
 
@@ -47,6 +48,22 @@ struct ChatView: View {
         }
         .navigationTitle("对话")
         .navigationBarTitleDisplayMode(.inline)
+        .onAppear {
+            restoreHistory()
+        }
+        .toolbar {
+            ToolbarItem(placement: .navigationBarTrailing) {
+                NavigationLink(destination: AgentLogView()) {
+                    Image(systemName: "list.bullet.rectangle")
+                }
+            }
+            ToolbarItem(placement: .navigationBarLeading) {
+                Button("清空") {
+                    clearConversation()
+                }
+                .disabled(messages.isEmpty)
+            }
+        }
         .alert(item: $pendingConfirm) { item in
             Alert(title: Text("确认执行「" + item.title + "」"),
                   message: Text(item.detail),
@@ -66,7 +83,7 @@ struct ChatView: View {
             Circle()
                 .fill(modelReady ? Color.green : Color.orange)
                 .frame(width: 8, height: 8)
-            Text(modelReady ? (store.loadedName ?? "模型已加载") : "未加载模型")
+            Text(statusText)
                 .font(.caption)
                 .foregroundColor(.secondary)
                 .lineLimit(1)
@@ -211,6 +228,16 @@ struct ChatView: View {
         store.engine.currentPath != nil
     }
 
+    private var statusText: String {
+        if modelReady {
+            return store.loadedName ?? "模型已加载"
+        }
+        if store.autoUnloaded {
+            return "内存紧张，已自动卸载模型"
+        }
+        return "未加载模型"
+    }
+
     private var canSend: Bool {
         modelReady && !isGenerating && !input.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
@@ -227,6 +254,60 @@ struct ChatView: View {
         confirmCompletion = nil
         pendingConfirm = nil
         completion?(approved)
+    }
+
+    // MARK: - 历史持久化
+
+    private func restoreHistory() {
+        guard !didLoadHistory else { return }
+        didLoadHistory = true
+        guard messages.isEmpty else { return }
+        let stored = ChatHistoryStore.shared.load()
+        guard !stored.isEmpty else { return }
+        var restored: [ChatMessage] = []
+        for item in stored {
+            let role: ChatMessage.Role
+            switch item.role {
+            case "user":
+                role = .user
+            case "tool":
+                role = .tool
+            default:
+                role = .assistant
+            }
+            restored.append(ChatMessage(role: role, text: item.text))
+        }
+        messages = restored
+    }
+
+    private func persistHistory() {
+        var stored: [StoredMessage] = []
+        for message in messages {
+            if message.isStreaming { continue }
+            if message.text.isEmpty { continue }
+            let roleText: String
+            switch message.role {
+            case .user:
+                roleText = "user"
+            case .assistant:
+                roleText = "assistant"
+            case .tool:
+                roleText = "tool"
+            }
+            stored.append(StoredMessage(id: message.id, role: roleText, text: message.text, time: Date()))
+        }
+        ChatHistoryStore.shared.save(stored)
+    }
+
+    private func clearConversation() {
+        if isGenerating {
+            runner?.cancel()
+            store.engine.cancelGeneration()
+            isGenerating = false
+        }
+        messages = []
+        errorText = nil
+        ChatHistoryStore.shared.clear()
     }
 
     private func send() {
@@ -317,6 +398,7 @@ struct ChatView: View {
             }
         }
         isGenerating = false
+        persistHistory()
     }
 
     /// 纯聊天用的 ChatML 提示词。
