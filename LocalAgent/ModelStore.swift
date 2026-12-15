@@ -606,16 +606,14 @@ final class LocalModelStore: ObservableObject {
         var diskResult: [DiskFile] = []
         let fm = FileManager.default
         let base = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
-        let keys: [URLResourceKey] = [.fileSizeKey]
-
         // 递归扫 Documents：模型可能在 Models 子目录，也可能被手动放到根目录；
         // 同时把 .part 半成品列出来，方便判断文件到底落在哪、下了多少。
         if let enumerator = fm.enumerator(at: base,
-                                          includingPropertiesForKeys: Set(keys),
+                                          includingPropertiesForKeys: [],
                                           options: [.skipsHiddenFiles]) {
             for case let url as URL in enumerator {
                 guard fm.fileExists(atPath: url.path) else { continue }
-                let size = (try? url.resourceValues(forKeys: keys).fileSize) ?? 0
+                let size = (try? fm.attributesOfItem(atPath: url.path)[.size] as? NSNumber)?.int64Value ?? 0
                 let rel = url.path.replacingOccurrences(of: base.path + "/", with: "")
                 diskResult.append(DiskFile(id: url.path,
                                            name: url.lastPathComponent,
