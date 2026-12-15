@@ -167,7 +167,7 @@ struct ModelView: View {
                 }
             }
             HStack(spacing: 14) {
-                Button("加载") {
+                Button(store.isLoadingModel ? "加载中…" : "加载") {
                     store.load(model: model.url)
                 }
                 .font(.caption)

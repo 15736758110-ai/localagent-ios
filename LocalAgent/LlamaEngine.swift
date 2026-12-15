@@ -2,15 +2,19 @@ import Foundation
 import llama
 
 enum LlamaEngineError: LocalizedError {
-    case modelLoadFailed(String)
+    case modelLoadFailed(String, detail: String?)
     case contextCreateFailed
     case notLoaded
     case decodeFailed(Int32)
 
     var errorDescription: String? {
         switch self {
-        case .modelLoadFailed(let path):
-            return "模型加载失败：" + path
+        case .modelLoadFailed(let path, let detail):
+            var text = "模型加载失败：" + path
+            if let detail = detail, !detail.isEmpty {
+                text += "（" + detail + "）"
+            }
+            return text
         case .contextCreateFailed:
             return "推理上下文创建失败（内存不足或量化不受支持）"
         case .notLoaded:
@@ -19,6 +23,44 @@ enum LlamaEngineError: LocalizedError {
             return "推理执行失败，错误码 " + String(code)
         }
     }
+}
+
+/// 捕获 llama.cpp 回调里的最近几行日志，加载失败时回传给界面，
+/// 否则只能看到一句笼统的“模型加载失败”，定位不到真实原因。
+private final class EngineLogCapture {
+    static let shared = EngineLogCapture()
+    private let lock = NSLock()
+    private var lines: [String] = []
+
+    func append(_ text: String) {
+        lock.lock()
+        lines.append(text)
+        if lines.count > 16 { lines.removeFirst(lines.count - 16) }
+        lock.unlock()
+    }
+
+    func clear() {
+        lock.lock()
+        lines.removeAll()
+        lock.unlock()
+    }
+
+    func recent() -> String {
+        lock.lock()
+        defer { lock.unlock() }
+        return lines.joined(separator: " ")
+            .replacingOccurrences(of: "\n", with: " ")
+    }
+}
+
+private let engineLogCallback: ggml_log_callback = { level, text, userData in
+    guard let text = text else { return }
+    let line = String(cString: text)
+    guard let ctx = userData else { return }
+    // DEBUG 太吵，INFO/WARN/ERROR/CONT 都保留。
+    if level.rawValue < 2 { return }
+    let capture = Unmanaged<EngineLogCapture>.fromOpaque(ctx).takeUnretainedValue()
+    capture.append(line)
 }
 
 /// 端侧推理引擎。加载一次模型，之后按轮次流式生成。
@@ -40,6 +82,11 @@ final class LlamaEngine {
         let value = (ctx != nil)
         stateLock.unlock()
         return value
+    }
+
+    init() {
+        let ctx = Unmanaged.passUnretained(EngineLogCapture.shared).toOpaque()
+        llama_log_set(engineLogCallback, ctx)
     }
 
     /// A15 六个核心，留两个给系统，避免整机卡顿。
@@ -65,6 +112,7 @@ final class LlamaEngine {
 
     private func loadSync(url: URL, threads: Int32) throws {
         unloadSync()
+        EngineLogCapture.shared.clear()
 
         // 先用全部层走 GPU（Metal），失败再退回纯 CPU。
         var loadedModel = loadModel(path: url.path, gpuLayers: 999)
@@ -72,12 +120,12 @@ final class LlamaEngine {
             loadedModel = loadModel(path: url.path, gpuLayers: 0)
         }
         guard let modelPtr = loadedModel else {
-            throw LlamaEngineError.modelLoadFailed(url.lastPathComponent)
+            throw LlamaEngineError.modelLoadFailed(url.lastPathComponent, detail: EngineLogCapture.shared.recent())
         }
 
         guard let vocabPtr = llama_model_get_vocab(modelPtr) else {
             llama_model_free(modelPtr)
-            throw LlamaEngineError.modelLoadFailed(url.lastPathComponent)
+            throw LlamaEngineError.modelLoadFailed(url.lastPathComponent, detail: EngineLogCapture.shared.recent())
         }
 
         var cparams = llama_context_default_params()

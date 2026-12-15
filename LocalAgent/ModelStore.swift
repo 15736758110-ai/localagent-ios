@@ -347,6 +347,13 @@ final class ModelDownloader: NSObject, ObservableObject {
             return
         }
         do {
+            // 收尾前核对真实落盘字节数：分片追加一旦有错位，文件看起来满了但内容是坏的。
+            let partSize = (try? FileManager.default.attributesOfItem(atPath: part.path)[.size] as? NSNumber)?.int64Value ?? 0
+            if expectedTotal > 0 && partSize != expectedTotal {
+                finishing = false
+                finishWithError("下载不完整：已 \(partSize) / \(expectedTotal) 字节，已保留进度，点继续接着下")
+                return
+            }
             if FileManager.default.fileExists(atPath: dest.path) {
                 try FileManager.default.removeItem(at: dest)
             }
@@ -630,6 +637,19 @@ final class LocalModelStore: ObservableObject {
         isLoadingModel = true
         engineError = nil
         autoUnloaded = false
+
+        // 加载前先核对文件大小：下载不完整时 llama 只会报笼统的加载失败，
+        // 这里先给出明确结论，并且不自动删除文件，让主人自己决定重下。
+        let actualSize = (try? FileManager.default.attributesOfItem(atPath: model.path)[.size] as? NSNumber)??.int64Value ?? 0
+        let expectedSize = ModelCatalog.entries.first(where: { $0.fileName == model.lastPathComponent })?.approxBytes ?? 0
+        if expectedSize > 0, actualSize != expectedSize {
+            DispatchQueue.main.async {
+                self.isLoadingModel = false
+                self.engineError = "文件大小不符：实际 \(actualSize) 字节，应为 \(expectedSize) 字节，可能下载不完整；可点删除后重新下载"
+            }
+            return
+        }
+
         engine.loadAsync(url: model, threads: LlamaEngine.recommendedThreads()) { error in
             DispatchQueue.main.async {
                 self.isLoadingModel = false
