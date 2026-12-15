@@ -5,6 +5,9 @@ struct ModelView: View {
     @ObservedObject var store: LocalModelStore
     @ObservedObject var downloader: ModelDownloader
 
+    @State private var customURL: String = ""
+    @State private var customError: String?
+
     var body: some View {
         NavigationView {
             List {
@@ -12,6 +15,27 @@ struct ModelView: View {
                     ForEach(ModelCatalog.entries) { entry in
                         catalogRow(entry)
                     }
+                }
+
+                Section(header: Text("自定义下载地址")) {
+                    TextField("https://某个镜像/xxx.gguf", text: $customURL)
+                        .font(.footnote)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled(true)
+                        .keyboardType(.URL)
+                    if let error = customError {
+                        Text(error)
+                            .font(.caption2)
+                            .foregroundColor(.red)
+                    }
+                    Button("用这个地址下载") {
+                        startCustomDownload()
+                    }
+                    .font(.caption)
+                    .disabled(customURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || downloader.isDownloading)
+                    Text("不想用内置源时，自己粘一个直链，App 会按同样流程下载、校验、加载。")
+                        .font(.caption2)
+                        .foregroundColor(.secondary)
                 }
 
                 Section(header: Text("已安装")) {
@@ -141,5 +165,27 @@ struct ModelView: View {
 
     private func alreadyInstalled(_ entry: ModelEntry) -> Bool {
         store.installed.contains { $0.url.lastPathComponent == entry.fileName }
+    }
+
+    private func startCustomDownload() {
+        let trimmed = customURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let url = URL(string: trimmed), let host = url.host, !host.isEmpty else {
+            customError = "地址格式不对，要以 https:// 开头"
+            return
+        }
+        var name = url.lastPathComponent
+        if name.isEmpty || !name.lowercased().hasSuffix(".gguf") {
+            name = "custom-" + String(Int(Date().timeIntervalSince1970)) + ".gguf"
+            customError = "地址里看不出文件名，已按 " + name + " 保存"
+        } else {
+            customError = nil
+        }
+        let entry = ModelEntry(id: "custom",
+                               title: name,
+                               fileName: name,
+                               mirrors: [trimmed],
+                               approxBytes: 0,
+                               note: "")
+        store.download(entry)
     }
 }
