@@ -2,18 +2,13 @@ name: LocalAgent
 options:
   bundleIdPrefix: com.localagent
   deploymentTarget:
-    iOS: "16.0"
+    iOS: "16.4"
   createIntermediateGroups: true
-
-packages:
-  LlamaCpp:
-    url: https://github.com/ggml-org/llama.cpp
-    branch: master
 
 settings:
   base:
     SWIFT_VERSION: "5.0"
-    IPHONEOS_DEPLOYMENT_TARGET: "16.0"
+    IPHONEOS_DEPLOYMENT_TARGET: "16.4"
     ENABLE_BITCODE: "NO"
 
 targets:
@@ -25,8 +20,8 @@ targets:
         excludes:
           - "Info.plist"
     dependencies:
-      - package: LlamaCpp
-        product: llama
+      - framework: vendor/llama.xcframework
+        embed: true
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.localagent.app
@@ -34,8 +29,8 @@ targets:
         INFOPLIST_FILE: LocalAgent/Info.plist
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
         TARGETED_DEVICE_FAMILY: "1"
-        MARKETING_VERSION: "0.1.0"
-        CURRENT_PROJECT_VERSION: "1"
+        MARKETING_VERSION: "0.2.0"
+        CURRENT_PROJECT_VERSION: "2"
         SWIFT_VERSION: "5.0"
         CODE_SIGNING_ALLOWED: "NO"
         CODE_SIGNING_REQUIRED: "NO"

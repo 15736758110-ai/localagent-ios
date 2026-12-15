@@ -5,3 +5,4 @@ Payload/
 build.log
 .DS_Store
 xcuserdata/
+vendor/

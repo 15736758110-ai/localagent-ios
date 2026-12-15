@@ -24,15 +24,21 @@ jobs:
           brew install xcodegen || true
           xcodegen --version
 
+      - name: Fetch llama.cpp xcframework
+        env:
+          LLAMA_TAG: b13304
+        run: |
+          set -euo pipefail
+          mkdir -p vendor
+          curl -fL --retry 3 -o /tmp/llama-xcf.zip \
+            "https://github.com/ggml-org/llama.cpp/releases/download/${LLAMA_TAG}/llama-${LLAMA_TAG}-xcframework.zip"
+          rm -rf /tmp/llama-xcf && mkdir -p /tmp/llama-xcf
+          unzip -q -o /tmp/llama-xcf.zip -d /tmp/llama-xcf
+          cp -R /tmp/llama-xcf/build-apple/llama.xcframework vendor/
+          test -d vendor/llama.xcframework/ios-arm64/llama.framework
+
       - name: Generate Xcode project
         run: xcodegen generate
-
-      - name: Resolve SPM dependencies
-        run: |
-          set -o pipefail
-          xcodebuild -project LocalAgent.xcodeproj \
-            -scheme LocalAgent \
-            -resolvePackageDependencies 2>&1 | tail -40
 
       - name: Build app
         run: |
