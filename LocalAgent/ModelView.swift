@@ -50,6 +50,25 @@ struct ModelView: View {
                     }
                 }
 
+                Section(header: Text("磁盘文件（诊断）")) {
+                    if store.diskFiles.isEmpty {
+                        Text("Documents 目录下没有任何文件")
+                            .font(.footnote)
+                            .foregroundColor(.secondary)
+                    } else {
+                        ForEach(store.diskFiles) { file in
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(file.relative)
+                                    .font(.caption)
+                                    .lineLimit(2)
+                                Text(file.sizeText)
+                                    .font(.caption2)
+                                    .foregroundColor(.secondary)
+                            }
+                        }
+                    }
+                }
+
                 Section(header: Text("运行状态")) {
                     StatusRow(title: "推理内核", detail: LlamaRuntime.isLinked ? "llama.cpp 已链接" : "未链接")
                     StatusRow(title: "当前模型", detail: store.loadedName ?? (store.isLoadingModel ? "加载中…" : "未加载"))

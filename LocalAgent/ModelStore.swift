@@ -80,6 +80,18 @@ struct InstalledModel: Identifiable {
     }
 }
 
+/// 诊断用：Documents 下真实落盘的每个文件，含半成品 .part，便于定位文件到底落在哪个目录。
+struct DiskFile: Identifiable {
+    let id: String
+    let name: String
+    let relative: String
+    let bytes: Int64
+
+    var sizeText: String {
+        ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file)
+    }
+}
+
 
 /// 后台可续的模型下载器。
 ///
@@ -557,6 +569,8 @@ extension ModelDownloader: URLSessionDownloadDelegate {
 final class LocalModelStore: ObservableObject {
 
     @Published private(set) var installed: [InstalledModel] = []
+    /// Documents 下所有落盘文件（含 .part 半成品），用于排查文件落点。
+    @Published private(set) var diskFiles: [DiskFile] = []
     @Published private(set) var isLoadingModel = false
     @Published private(set) var loadedName: String?
     @Published private(set) var engineError: String?
@@ -588,22 +602,35 @@ final class LocalModelStore: ObservableObject {
     }
 
     func refresh() {
-        var result: [InstalledModel] = []
+        var installedResult: [InstalledModel] = []
+        var diskResult: [DiskFile] = []
         let fm = FileManager.default
-        let dir = LocalModelStore.modelsDirectory
-        if let items = try? fm.contentsOfDirectory(at: dir,
-                                                   includingPropertiesForKeys: [.fileSizeKey],
-                                                   options: [.skipsHiddenFiles]) {
-            for url in items where url.pathExtension.lowercased() == "gguf" {
-                // 重装/清理后磁盘上可能已无此文件，别把失效条目留在列表里。
+        let base = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+        let keys: [URLResourceKey] = [.fileSizeKey]
+
+        // 递归扫 Documents：模型可能在 Models 子目录，也可能被手动放到根目录；
+        // 同时把 .part 半成品列出来，方便判断文件到底落在哪、下了多少。
+        if let enumerator = fm.enumerator(at: base,
+                                          includingPropertiesForKeys: keys,
+                                          options: [.skipsHiddenFiles]) {
+            for case let url as URL in enumerator {
                 guard fm.fileExists(atPath: url.path) else { continue }
-                let size = (try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
-                let info = try? GGUFInspector.inspect(url: url)
-                result.append(InstalledModel(url: url, bytes: Int64(size), info: info))
+                let size = (try? url.resourceValues(forKeys: keys).fileSize) ?? 0
+                let rel = url.path.replacingOccurrences(of: base.path + "/", with: "")
+                diskResult.append(DiskFile(id: url.path,
+                                           name: url.lastPathComponent,
+                                           relative: rel,
+                                           bytes: Int64(size)))
+                if url.pathExtension.lowercased() == "gguf" {
+                    let info = try? GGUFInspector.inspect(url: url)
+                    installedResult.append(InstalledModel(url: url, bytes: Int64(size), info: info))
+                }
             }
         }
-        result.sort { $0.url.lastPathComponent < $1.url.lastPathComponent }
-        installed = result
+        installedResult.sort { $0.url.lastPathComponent < $1.url.lastPathComponent }
+        diskResult.sort { $0.relative < $1.relative }
+        installed = installedResult
+        diskFiles = diskResult
     }
 
     func destination(for entry: ModelEntry) -> URL {
