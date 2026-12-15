@@ -5,6 +5,9 @@ on:
     branches: [ main ]
   workflow_dispatch:
 
+permissions:
+  contents: write
+
 jobs:
   build:
     runs-on: macos-15
@@ -88,6 +91,11 @@ jobs:
           zip -qry LocalAgent-unsigned.ipa Payload
           ls -lh LocalAgent-unsigned.ipa
 
+          # IPA 必须是标准 zip 容器，且顶层目录为 Payload/，否则侧载工具会拒收。
+          head -c 2 LocalAgent-unsigned.ipa | grep -q "PK"
+          unzip -l LocalAgent-unsigned.ipa | grep -q "Payload/LocalAgent.app/"
+          echo "IPA 结构校验通过"
+
       - name: Upload IPA
         if: success()
         uses: actions/upload-artifact@v4
@@ -96,3 +104,21 @@ jobs:
           path: LocalAgent-unsigned.ipa
           if-no-files-found: error
           retention-days: 30
+
+      # GitHub 的 artifact 一定是 zip 包，下载下来会是 LocalAgent-unsigned-ipa.zip。
+      # Release 附件是原样文件，所以这里再发一份纯 .ipa，下载即得 .ipa。
+      - name: Publish IPA as Release asset
+        if: success()
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          TAG="build-${GITHUB_RUN_NUMBER}"
+          TITLE="本地智能体 构建 ${GITHUB_RUN_NUMBER}"
+          NOTES="未签名 IPA，供侧载用。提交 ${GITHUB_SHA:0:7}"
+          gh release create "$TAG" LocalAgent-unsigned.ipa \
+            --title "$TITLE" \
+            --notes "$NOTES" \
+            --latest \
+            || gh release upload "$TAG" LocalAgent-unsigned.ipa --clobber
+          echo "release: https://github.com/${GITHUB_REPOSITORY}/releases/tag/${TAG}"
