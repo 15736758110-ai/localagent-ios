@@ -78,6 +78,7 @@ struct ModelView: View {
             .navigationTitle("模型")
             .onAppear {
                 store.refresh()
+                store.dismissError()
             }
         }
         .navigationViewStyle(.stack)

@@ -634,6 +634,11 @@ final class LocalModelStore: ObservableObject {
         refresh()
     }
 
+    /// 离开页面再回来时，清掉上一次遗留的红字报错。
+    func dismissError() {
+        engineError = nil
+    }
+
     /// 丢掉一份下了一半的残留。
     func discardPartial(_ entry: ModelEntry) {
         try? FileManager.default.removeItem(at: destination(for: entry).appendingPathExtension("part"))
