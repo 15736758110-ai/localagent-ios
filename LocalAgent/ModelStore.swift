@@ -71,10 +71,99 @@ struct InstalledModel: Identifiable {
     }
 }
 
-/// 自己发 Range 请求、边收边写 .part 文件的下载器。
-/// 不用 URLSessionDownloadTask 的 resumeData：那个要服务端配合 ETag，hf-mirror 走 302 到 CDN 时经常失效。
-/// 这里续传的依据就是磁盘上已经写好的字节数，杀掉 App 再进来也能接着下。
+
+/// 可下载的模型条目。只放经过验证、手机端真能跑起来的。
+struct ModelEntry: Identifiable {
+    let id: String
+    let title: String
+    let fileName: String
+    let mirrors: [String]
+    let approxBytes: Int64
+    let note: String
+
+    var urls: [URL] {
+        mirrors.compactMap { URL(string: $0) }
+    }
+
+    /// 只取主机名，用来在界面上说明当前在从哪个源下。
+    var mirrorHosts: [String] {
+        urls.map { $0.host ?? "未知源" }
+    }
+}
+
+enum ModelCatalog {
+
+    /// hf-mirror.com 放第一位：国内直连可达，支持 Range 断点续传，实测取到的是原始 GGUF 字节。
+    /// huggingface.co 只作最后兜底（国内多数网络解析不了这个域名）。
+    static let entries: [ModelEntry] = [
+        ModelEntry(
+            id: "qwen3-1.7b-q4km",
+            title: "Qwen3 1.7B（Q4_K_M）",
+            fileName: "Qwen3-1.7B-Q4_K_M.gguf",
+            mirrors: [
+                "https://hf-mirror.com/unsloth/Qwen3-1.7B-GGUF/resolve/main/Qwen3-1.7B-Q4_K_M.gguf",
+                "https://huggingface.co/unsloth/Qwen3-1.7B-GGUF/resolve/main/Qwen3-1.7B-Q4_K_M.gguf"
+            ],
+            approxBytes: 1_107_409_472,
+            note: "推荐：6GB 内存可跑，能推理，也能做单步工具调用"
+        ),
+        ModelEntry(
+            id: "qwen3-0.6b-q8",
+            title: "Qwen3 0.6B（Q8_0）",
+            fileName: "Qwen3-0.6B-Q8_0.gguf",
+            mirrors: [
+                "https://hf-mirror.com/unsloth/Qwen3-0.6B-GGUF/resolve/main/Qwen3-0.6B-Q8_0.gguf",
+                "https://huggingface.co/unsloth/Qwen3-0.6B-GGUF/resolve/main/Qwen3-0.6B-Q8_0.gguf"
+            ],
+            approxBytes: 639_447_744,
+            note: "最小可用：出字快、占内存少，逻辑能力弱，适合先验证链路"
+        )
+    ]
+
+    static func entry(withID id: String) -> ModelEntry? {
+        for entry in entries where entry.id == id {
+            return entry
+        }
+        return nil
+    }
+}
+
+/// 已落在沙盒里的模型文件。
+struct InstalledModel: Identifiable {
+    let url: URL
+    let bytes: Int64
+    let info: GGUFInfo?
+
+    var id: String { url.path }
+
+    var displayName: String {
+        let base = url.deletingPathExtension().lastPathComponent
+        if let arch = info?.architecture, let q = info?.quantization {
+            return base + "（" + arch + " / " + q + "）"
+        }
+        return base
+    }
+
+    var sizeText: String {
+        ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file)
+    }
+}
+
+/// 后台可续的模型下载器。
+///
+/// 关键点：用「后台 URLSession 的 downloadTask」，任务由系统进程托管，
+/// App 被挂起甚至被系统杀掉，下载仍在继续；任务完成时系统会唤醒 App 把文件交回来。
+/// 每片只请求 16MB（Range 分片），下完立刻追加进 .part，所以：
+///   1. 进度是真落盘的，杀进程也不会白下；
+///   2. 用户手动暂停最多损失正在下的那一片，不会退回 0；
+///   3. 断网/切 WiFi 后重新按 .part 大小发下一段。
 final class ModelDownloader: NSObject, ObservableObject {
+
+    /// 全局单例：后台事件可能在 App 重启后才送达，必须能接回同一个实例。
+    static let shared = ModelDownloader()
+    static let backgroundSessionID = "com.localagent.background.download"
+    /// 单片大小，兼顾「暂停损失的字节」和「后台任务调度开销」。
+    static let chunkBytes: Int64 = 16 * 1024 * 1024
 
     @Published private(set) var isDownloading = false
     @Published private(set) var activeEntryID: String?
@@ -84,52 +173,57 @@ final class ModelDownloader: NSObject, ObservableObject {
     @Published private(set) var statusText: String = ""
     @Published private(set) var errorText: String?
     @Published private(set) var currentHost: String = ""
+    /// 下载真正完成时抛出目标 URL，界面据此刷新并加载模型。
+    @Published private(set) var finishedURL: URL?
 
     private var session: URLSession?
-    private var task: URLSessionDataTask?
-    private var handle: FileHandle?
-    private var partURL: URL?
-    private var finalURL: URL?
+    private var task: URLSessionDownloadTask?
     private var entry: ModelEntry?
-    private var mirrorIndex: Int = 0
-    private var triedHosts: [String] = []
-    private var finishedHandler: ((URL) -> Void)?
+    private var finalURL: URL?
+    private var partURL: URL?
 
-    /// 已写入磁盘的字节数（等于续传起点 + 本次已收）。
+    /// 已确认落到 .part 的字节数，等于下一次 Range 的起点。
     private var offset: Int64 = 0
     private var expectedTotal: Int64 = 0
-    private var incompleteRetries: Int = 0
+    private var mirrorIndex: Int = 0
+    private var triedHosts: [String] = []
+    private var emptyRounds: Int = 0
     private var finishing: Bool = false
+    /// 系统交给我们的后台收尾回调，事件处理完必须调用，否则 App 会被强杀。
+    private var pendingBackgroundHandler: (() -> Void)?
+
+    private override init() {
+        super.init()
+        restoreState()
+    }
 
     // MARK: - 对外
 
-    func start(entry: ModelEntry, destination: URL, onFinish: @escaping (URL) -> Void) {
+    func start(entry: ModelEntry, destination: URL) {
         cancel()
         self.entry = entry
         self.finalURL = destination
         self.partURL = destination.appendingPathExtension("part")
-        self.finishedHandler = onFinish
         self.mirrorIndex = 0
         self.triedHosts = []
-        self.incompleteRetries = 0
+        self.emptyRounds = 0
         self.finishing = false
         self.errorText = nil
+        self.finishedURL = nil
         self.progress = 0
-        self.receivedBytes = 0
+        self.receivedBytes = ModelDownloader.partialBytes(of: destination)
         self.totalBytes = entry.approxBytes
         self.activeEntryID = entry.id
         self.isDownloading = true
-        beginMirror()
+        saveState()
+        beginChunk()
     }
 
+    /// 暂停：已完成的片都留在 .part 里，最多损失正在下的一片。
     func cancel() {
         finishing = true
         task?.cancel()
         task = nil
-        try? handle?.close()
-        handle = nil
-        session?.invalidateAndCancel()
-        session = nil
         isDownloading = false
         activeEntryID = nil
         statusText = ""
@@ -145,10 +239,51 @@ final class ModelDownloader: NSObject, ObservableObject {
         return size?.int64Value ?? 0
     }
 
-    // MARK: - 内部
+    /// App 被后台事件唤醒时调用，重新接上会话。
+    func adoptBackgroundEvents(identifier: String, completionHandler: @escaping () -> Void) {
+        guard identifier == ModelDownloader.backgroundSessionID else {
+            completionHandler()
+            return
+        }
+        pendingBackgroundHandler = completionHandler
+        restoreState()
+        let currentSession = ensureSession()
+        currentSession.getTasksWithCompletionHandler { _, _, downloads in
+            guard let first = downloads.first else { return }
+            self.task = first
+            DispatchQueue.main.async {
+                self.isDownloading = true
+                if self.statusText.isEmpty {
+                    self.statusText = "后台下载进行中…"
+                }
+            }
+        }
+    }
 
-    private func beginMirror() {
-        guard let entry = entry, let part = partURL else { return }
+    // MARK: - 会话
+
+    private func ensureSession() -> URLSession {
+        if let existing = session { return existing }
+        let config = URLSessionConfiguration.background(withIdentifier: ModelDownloader.backgroundSessionID)
+        config.isDiscretionary = false
+        config.sessionSendsLaunchEvents = true
+        config.timeoutIntervalForRequest = 60
+        config.timeoutIntervalForResource = 60 * 60 * 6
+        config.requestCachePolicy = .reloadIgnoringLocalCacheData
+        config.httpMaximumConnectionsPerHost = 1
+        let queue = OperationQueue()
+        queue.maxConcurrentOperationCount = 1
+        let created = URLSession(configuration: config, delegate: self, delegateQueue: queue)
+        session = created
+        return created
+    }
+
+    // MARK: - 分片下载
+
+    private func beginChunk() {
+        guard let entry = entry, let dest = finalURL else { return }
+        guard !finishing else { return }
+
         let urls = entry.urls
         guard mirrorIndex < urls.count else {
             fail("所有下载地址都失败：" + triedHosts.joined(separator: "、"))
@@ -158,95 +293,103 @@ final class ModelDownloader: NSObject, ObservableObject {
         let url = urls[mirrorIndex]
         let host = url.host ?? "未知源"
         currentHost = host
-        triedHosts.append(host)
-
-        try? FileManager.default.createDirectory(at: part.deletingLastPathComponent(),
-                                                withIntermediateDirectories: true,
-                                                attributes: nil)
-        if !FileManager.default.fileExists(atPath: part.path) {
-            FileManager.default.createFile(atPath: part.path, contents: nil)
+        if !triedHosts.contains(host) {
+            triedHosts.append(host)
         }
 
-        var resumeFrom = ModelDownloader.partialBytes(of: finalURL ?? part)
-        // 半成品比整份还大，说明上次写坏了，重头来。
+        // 起点永远是磁盘上真实写完的字节数，不信任内存状态。
+        var resumeFrom = ModelDownloader.partialBytes(of: dest)
         if entry.approxBytes > 0 && resumeFrom > entry.approxBytes {
-            try? FileManager.default.removeItem(at: part)
-            FileManager.default.createFile(atPath: part.path, contents: nil)
+            try? FileManager.default.removeItem(at: dest.appendingPathExtension("part"))
             resumeFrom = 0
         }
-
         offset = resumeFrom
         expectedTotal = entry.approxBytes
 
-        guard let fileHandle = try? FileHandle(forWritingTo: part) else {
-            fail("无法写入下载文件")
+        if expectedTotal > 0 && offset >= expectedTotal {
+            finalize()
             return
         }
-        fileHandle.seekToEndOfFile()
-        handle = fileHandle
-
-        statusText = resumeFrom > 0
-            ? "续传中：已有 " + ByteCountFormatter.string(fromByteCount: resumeFrom, countStyle: .file) + "（" + host + "）"
-            : "正在连接 " + host + " …"
 
         var request = URLRequest(url: url)
-        request.setValue("LocalAgent/0.4", forHTTPHeaderField: "User-Agent")
+        request.setValue("LocalAgent/0.6", forHTTPHeaderField: "User-Agent")
+        request.timeoutInterval = 60
         if resumeFrom > 0 {
-            request.setValue("bytes=" + String(resumeFrom) + "-", forHTTPHeaderField: "Range")
+            let end = resumeFrom + ModelDownloader.chunkBytes - 1
+            let range = "bytes=" + String(resumeFrom) + "-" + String(end)
+            request.setValue(range, forHTTPHeaderField: "Range")
+        } else {
+            request.setValue("bytes=0-" + String(ModelDownloader.chunkBytes - 1),
+                             forHTTPHeaderField: "Range")
         }
 
-        let config = URLSessionConfiguration.default
-        config.timeoutIntervalForRequest = 60
-        config.timeoutIntervalForResource = 60 * 60 * 6
-        config.requestCachePolicy = .reloadIgnoringLocalCacheData
-        let queue = OperationQueue()
-        queue.maxConcurrentOperationCount = 1
-        let newSession = URLSession(configuration: config, delegate: self, delegateQueue: queue)
-        session = newSession
-
-        let newTask = newSession.dataTask(with: request)
+        let currentSession = ensureSession()
+        let newTask = currentSession.downloadTask(with: request)
+        newTask.taskDescription = ModelDownloader.backgroundSessionID
         task = newTask
-        publishProgress()
+        publishProgress(done: offset, total: expectedTotal, host: host, resuming: resumeFrom > 0)
         newTask.resume()
     }
 
-    private func publishProgress() {
-        let total = expectedTotal > 0 ? expectedTotal : (entry?.approxBytes ?? 0)
-        let done = offset
-        let ratio = total > 0 ? Double(done) / Double(total) : 0
-        let host = currentHost
-        DispatchQueue.main.async {
-            self.receivedBytes = done
-            self.totalBytes = total
-            self.progress = min(max(ratio, 0), 1)
-            self.statusText = "已下载 " + ByteCountFormatter.string(fromByteCount: done, countStyle: .file)
-                + " / " + ByteCountFormatter.string(fromByteCount: total, countStyle: .file)
+    private func publishProgress(done: Int64, total: Int64, host: String, resuming: Bool) {
+        let totalValue = total > 0 ? total : (entry?.approxBytes ?? 0)
+        let ratio = totalValue > 0 ? Double(done) / Double(totalValue) : 0
+        let text: String
+        if done <= 0 && totalValue <= 0 {
+            text = "正在连接 " + host + " …"
+        } else {
+            text = (resuming ? "续传中 " : "已下载 ")
+                + ByteCountFormatter.string(fromByteCount: done, countStyle: .file)
+                + " / " + ByteCountFormatter.string(fromByteCount: totalValue, countStyle: .file)
                 + (host.isEmpty ? "" : "（" + host + "）")
         }
-    }
-
-    private func fail(_ message: String) {
-        finishing = true
-        try? handle?.close()
-        handle = nil
-        session?.invalidateAndCancel()
-        session = nil
         DispatchQueue.main.async {
-            self.isDownloading = false
-            self.activeEntryID = nil
-            self.errorText = message
+            self.receivedBytes = done
+            self.totalBytes = totalValue
+            self.progress = min(max(ratio, 0), 1)
+            self.statusText = text
         }
     }
 
-    private func finishSuccess() {
+    // MARK: - 收尾
+
+    private func appendChunk(at location: URL) -> Bool {
+        guard let part = partURL else { return false }
+        let fm = FileManager.default
+        try? fm.createDirectory(at: part.deletingLastPathComponent(),
+                                withIntermediateDirectories: true,
+                                attributes: nil)
+        if !fm.fileExists(atPath: part.path) {
+            fm.createFile(atPath: part.path, contents: nil)
+        }
+        do {
+            let reader = try FileHandle(forReadingFrom: location)
+            let writer = try FileHandle(forWritingTo: part)
+            writer.seekToEndOfFile()
+            while true {
+                let chunk = reader.readData(ofLength: 1 << 20)
+                if chunk.isEmpty { break }
+                writer.write(chunk)
+                offset += Int64(chunk.count)
+            }
+            try? reader.close()
+            try? writer.close()
+        } catch {
+            fail("写入失败：" + error.localizedDescription)
+            return false
+        }
+        try? fm.removeItem(at: location)
+        return true
+    }
+
+    private func finalize() {
         guard !finishing else { return }
         finishing = true
-        try? handle?.close()
-        handle = nil
-        session?.invalidateAndCancel()
-        session = nil
-
-        guard let part = partURL, let dest = finalURL else { return }
+        task = nil
+        guard let part = partURL, let dest = finalURL else {
+            finishWithError("内部状态异常，请重新下载")
+            return
+        }
         do {
             if FileManager.default.fileExists(atPath: dest.path) {
                 try FileManager.default.removeItem(at: dest)
@@ -257,49 +400,52 @@ final class ModelDownloader: NSObject, ObservableObject {
             var mutable = dest
             try? mutable.setResourceValues(values)
         } catch {
-            DispatchQueue.main.async {
-                self.isDownloading = false
-                self.activeEntryID = nil
-                self.errorText = "保存失败：" + error.localizedDescription
-            }
+            finishWithError("保存失败：" + error.localizedDescription)
             return
         }
-
-        let handler = finishedHandler
-        let doneBytes = offset
+        clearState()
+        let done = offset
         DispatchQueue.main.async {
             self.isDownloading = false
             self.activeEntryID = nil
             self.progress = 1
-            self.statusText = "下载完成，共 " + ByteCountFormatter.string(fromByteCount: doneBytes, countStyle: .file)
+            self.statusText = "下载完成，共 " + ByteCountFormatter.string(fromByteCount: done, countStyle: .file)
+            self.finishedURL = dest
         }
-        handler?(dest)
     }
 
-    private func handleFailure(_ error: Error, status: Int?) {
-        if finishing { return }
-        try? handle?.close()
-        handle = nil
-        session?.invalidateAndCancel()
-        session = nil
-
-        let reason: String
-        if let status = status {
-            reason = "HTTP " + String(status)
-        } else {
-            reason = friendlyMessage(for: error)
+    private func finishWithError(_ message: String) {
+        DispatchQueue.main.async {
+            self.isDownloading = false
+            self.activeEntryID = nil
+            self.errorText = message
         }
-        let host = currentHost
+    }
 
-        if let entry = entry, mirrorIndex + 1 < entry.urls.count {
+    private func fail(_ message: String) {
+        finishing = true
+        task?.cancel()
+        task = nil
+        finishWithError(message)
+    }
+
+    private func handleError(_ error: Error) {
+        let reason = friendlyMessage(for: error)
+        let host = currentHost
+        guard let entry = entry else {
+            finishWithError("下载中断：" + reason + "，点继续接着下")
+            return
+        }
+        if mirrorIndex + 1 < entry.urls.count {
             DispatchQueue.main.async {
                 self.statusText = host + " 失败（" + reason + "），换下一个源…"
             }
             mirrorIndex += 1
-            beginMirror()
+            finishing = false
+            beginChunk()
             return
         }
-        fail("下载失败：" + reason + (host.isEmpty ? "" : "（" + host + "）"))
+        finishWithError("下载中断：" + reason + "，已保留进度，点继续接着下")
     }
 
     private func friendlyMessage(for error: Error) -> String {
@@ -314,7 +460,7 @@ final class ModelDownloader: NSObject, ObservableObject {
         case NSURLErrorTimedOut:
             return "连接超时"
         case NSURLErrorNetworkConnectionLost:
-            return "网络中断，已保留进度，再点一次接着下"
+            return "网络中断"
         case NSURLErrorSecureConnectionFailed, NSURLErrorServerCertificateUntrusted:
             return "TLS 握手失败"
         default:
@@ -322,109 +468,128 @@ final class ModelDownloader: NSObject, ObservableObject {
         }
     }
 
-    /// 从 Content-Range 里解析总长度，例如 "bytes 100-999/1107409472"。
-    private static func totalFromContentRange(_ value: String?) -> Int64? {
-        guard let value = value else { return nil }
-        guard let slash = value.lastIndex(of: "/") else { return nil }
-        let tail = value[value.index(after: slash)...]
-        return Int64(tail.trimmingCharacters(in: .whitespaces))
+    // MARK: - 状态持久化（App 被杀后靠它恢复）
+
+    private var stateURL: URL {
+        let base = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+        return base.appendingPathComponent("download-state.json")
+    }
+
+    private func saveState() {
+        guard let entry = entry else { return }
+        let dict: [String: String] = ["entryID": entry.id, "fileName": entry.fileName]
+        if let data = try? JSONSerialization.data(withJSONObject: dict, options: []) {
+            try? data.write(to: stateURL)
+        }
+    }
+
+    private func clearState() {
+        try? FileManager.default.removeItem(at: stateURL)
+    }
+
+    private func restoreState() {
+        guard entry == nil else { return }
+        guard let data = try? Data(contentsOf: stateURL) else { return }
+        guard let dict = (try? JSONSerialization.jsonObject(with: data, options: [])) as? [String: String] else { return }
+        guard let id = dict["entryID"] else { return }
+        guard let restored = ModelCatalog.entry(withID: id) else { return }
+        entry = restored
+        let base = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+        let models = base.appendingPathComponent("Models", isDirectory: true)
+        let destination = models.appendingPathComponent(restored.fileName)
+        finalURL = destination
+        partURL = destination.appendingPathExtension("part")
+        activeEntryID = restored.id
+        expectedTotal = restored.approxBytes
+        totalBytes = restored.approxBytes
+        offset = ModelDownloader.partialBytes(of: destination)
+        receivedBytes = offset
     }
 }
 
-extension ModelDownloader: URLSessionDataDelegate {
+extension ModelDownloader: URLSessionDownloadDelegate {
 
     func urlSession(_ session: URLSession,
-                    dataTask: URLSessionDataTask,
-                    didReceive response: URLResponse,
-                    completionHandler: @escaping (URLSession.ResponseDisposition) -> Void) {
-        guard let http = response as? HTTPURLResponse else {
-            completionHandler(.cancel)
-            handleFailure(ToolError.failed("响应异常"), status: nil)
-            return
+                    downloadTask: URLSessionDownloadTask,
+                    didWriteData bytesWritten: Int64,
+                    totalBytesWritten: Int64,
+                    totalBytesExpectedToWrite: Int64) {
+        var total = expectedTotal
+        if offset + totalBytesExpectedToWrite > total {
+            total = offset + totalBytesExpectedToWrite
         }
-
-        switch http.statusCode {
-        case 206:
-            if let total = ModelDownloader.totalFromContentRange(http.value(forHTTPHeaderField: "Content-Range")) {
-                expectedTotal = total
-            }
-            // 服务端返回的起点如果不等于我们的偏移，说明 Range 没按预期生效。
-            if let range = http.value(forHTTPHeaderField: "Content-Range"),
-               range.count > 7,
-               let dash = range.firstIndex(of: "-") {
-                let startText = range[range.index(range.startIndex, offsetBy: 6)..<dash]
-                if let start = Int64(startText.trimmingCharacters(in: .whitespaces)), start != offset {
-                    offset = start
-                    try? handle?.truncate(atOffset: UInt64(start))
-                    try? handle?.seek(toOffset: UInt64(start))
-                }
-            }
-        case 200:
-            // 服务端忽略 Range，只能整份重下。
-            offset = 0
-            expectedTotal = http.expectedContentLength > 0 ? http.expectedContentLength : expectedTotal
-            try? handle?.truncate(atOffset: 0)
-            try? handle?.seek(toOffset: 0)
-        case 416:
-            // 本地已有字节数已经 >= 文件长度，直接收尾。
-            completionHandler(.cancel)
-            finishSuccess()
-            return
-        default:
-            completionHandler(.cancel)
-            handleFailure(ToolError.failed("HTTP " + String(http.statusCode)), status: http.statusCode)
-            return
-        }
-
-        publishProgress()
-        completionHandler(.allow)
+        publishProgress(done: offset + totalBytesWritten,
+                        total: total,
+                        host: currentHost,
+                        resuming: offset > 0)
     }
 
-    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
-        guard !finishing, let fileHandle = handle else { return }
-        do {
-            try fileHandle.write(contentsOf: data)
-        } catch {
-            handleFailure(error, status: nil)
+    func urlSession(_ session: URLSession,
+                    downloadTask: URLSessionDownloadTask,
+                    didFinishDownloadingTo location: URL) {
+        guard !finishing else { return }
+        let status = (downloadTask.response as? HTTPURLResponse)?.statusCode ?? 0
+
+        if status == 416 {
+            // 服务端认为本地已经拿满：直接收尾。
+            if let dest = finalURL {
+                offset = ModelDownloader.partialBytes(of: dest)
+            }
+            finalize()
             return
         }
-        offset += Int64(data.count)
-        publishProgress()
+
+        if status == 200 && offset > 0 {
+            // 服务端忽略了 Range，交回来的是整份文件，只能从 0 重来。
+            offset = 0
+            if let part = partURL {
+                try? FileManager.default.removeItem(at: part)
+            }
+        }
+
+        let before = offset
+        guard appendChunk(at: location) else { return }
+        let gained = offset - before
+        publishProgress(done: offset, total: expectedTotal, host: currentHost, resuming: false)
+
+        if expectedTotal > 0 && offset >= expectedTotal {
+            finalize()
+            return
+        }
+
+        if gained <= 0 {
+            emptyRounds += 1
+            if emptyRounds > 3 {
+                fail("服务端没有返回新数据，已保留进度")
+                return
+            }
+        } else {
+            emptyRounds = 0
+        }
+
+        // 接着下下一片：后台被唤醒的那几十秒足够把下一个任务排进系统。
+        finishing = false
+        beginChunk()
     }
 
     func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
-        if finishing { return }
-
+        guard !finishing else { return }
         if let error = error {
             let nsError = error as NSError
             if nsError.code == NSURLErrorCancelled { return }
-            handleFailure(error, status: nil)
-            return
+            handleError(error)
         }
+    }
 
-        let written = offset
-        if expectedTotal > 0 && written < expectedTotal {
-            // 连接被服务端提前关掉，但字节是连续的，续传接着来。
-            if incompleteRetries < 2 {
-                incompleteRetries += 1
-                try? handle?.close()
-                handle = nil
-                self.session?.invalidateAndCancel()
-                self.session = nil
-                beginMirror()
-                return
+    func urlSessionDidFinishEvents(forBackgroundURLSession session: URLSession) {
+        if let handler = pendingBackgroundHandler {
+            pendingBackgroundHandler = nil
+            DispatchQueue.main.async {
+                handler()
             }
-            fail("下载不完整（"
-                 + ByteCountFormatter.string(fromByteCount: written, countStyle: .file)
-                 + " / " + ByteCountFormatter.string(fromByteCount: expectedTotal, countStyle: .file)
-                 + "），再点一次会接着下")
-            return
         }
-
-        finishSuccess()
     }
 }
-
 /// 全局模型与推理状态。
 final class LocalModelStore: ObservableObject {
 
@@ -437,8 +602,9 @@ final class LocalModelStore: ObservableObject {
     /// 因为系统内存告警被动卸载过模型，界面提示一句。
     @Published private(set) var autoUnloaded: Bool = false
 
-    let downloader = ModelDownloader()
+    let downloader = ModelDownloader.shared
     let engine = LlamaEngine()
+    private var cancellables: Set<AnyCancellable> = []
 
     static var modelsDirectory: URL {
         let base = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
@@ -447,6 +613,15 @@ final class LocalModelStore: ObservableObject {
 
     init() {
         refresh()
+        // 后台下载完成（包括 App 被杀后由系统唤醒的那次）要在这里落地：刷新列表并自动加载。
+        downloader.$finishedURL
+            .receive(on: DispatchQueue.main)
+            .sink { url in
+                guard let url = url else { return }
+                self.refresh()
+                self.load(model: url)
+            }
+            .store(in: &cancellables)
     }
 
     func refresh() {
@@ -478,12 +653,7 @@ final class LocalModelStore: ObservableObject {
     func download(_ entry: ModelEntry) {
         guard !downloader.isDownloading else { return }
         let dest = destination(for: entry)
-        downloader.start(entry: entry, destination: dest) { _ in
-            DispatchQueue.main.async {
-                self.refresh()
-                self.load(model: dest)
-            }
-        }
+        downloader.start(entry: entry, destination: dest)
     }
 
     func delete(_ model: InstalledModel) {

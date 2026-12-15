@@ -100,11 +100,14 @@ struct ModelView: View {
             }
 
             if isActiveDownload(entry) {
+                Text("可切后台或退出 App，下载由系统继续")
+                    .font(.caption2)
+                    .foregroundColor(.green)
                 ProgressView(value: downloader.progress)
                 Text(downloader.statusText)
                     .font(.caption2)
                     .foregroundColor(.secondary)
-                Button("暂停（保留进度）") {
+                Button("暂停（最多丢 16MB）") {
                     downloader.cancel()
                 }
                 .font(.caption)
