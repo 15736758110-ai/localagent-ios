@@ -237,7 +237,7 @@ final class ModelDownloader: NSObject, ObservableObject {
         expectedTotal = entry.approxBytes
 
         if expectedTotal > 0 && offset >= expectedTotal {
-            finalize()
+            finalizeDownload()
             return
         }
 
@@ -312,7 +312,7 @@ final class ModelDownloader: NSObject, ObservableObject {
         return true
     }
 
-    private func finalize() {
+    private func finalizeDownload() {
         guard !finishing else { return }
         finishing = true
         task = nil
@@ -465,7 +465,7 @@ extension ModelDownloader: URLSessionDownloadDelegate {
             if let dest = finalURL {
                 offset = ModelDownloader.partialBytes(of: dest)
             }
-            finalize()
+            finalizeDownload()
             return
         }
 
@@ -483,7 +483,7 @@ extension ModelDownloader: URLSessionDownloadDelegate {
         publishProgress(done: offset, total: expectedTotal, host: currentHost, resuming: false)
 
         if expectedTotal > 0 && offset >= expectedTotal {
-            finalize()
+            finalizeDownload()
             return
         }
 
