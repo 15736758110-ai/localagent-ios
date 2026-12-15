@@ -1,0 +1,70 @@
+name: Build Unsigned IPA
+
+on:
+  push:
+    branches: [ main ]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: macos-15-intel
+    timeout-minutes: 40
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Toolchain info
+        run: |
+          xcodebuild -version
+          sw_vers
+
+      - name: Install XcodeGen
+        run: |
+          brew install xcodegen || true
+          xcodegen --version
+
+      - name: Generate Xcode project
+        run: xcodegen generate
+
+      - name: Build app
+        run: |
+          set -o pipefail
+          xcodebuild \
+            -project LocalAgent.xcodeproj \
+            -scheme LocalAgent \
+            -sdk iphoneos \
+            -configuration Release \
+            -derivedDataPath build \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            build 2>&1 | tee build.log | tail -80
+
+      - name: Show build errors
+        if: failure()
+        run: |
+          echo "===== last 120 lines ====="
+          tail -120 build.log || true
+          echo "===== actool / error lines ====="
+          grep -nE "error:|actool|failed" build.log | tail -60 || true
+
+      - name: Package unsigned IPA
+        if: success()
+        run: |
+          APP_PATH="build/Build/Products/Release-iphoneos/LocalAgent.app"
+          test -d "$APP_PATH"
+          rm -rf Payload
+          mkdir -p Payload
+          cp -R "$APP_PATH" Payload/
+          zip -qry LocalAgent-unsigned.ipa Payload
+          ls -lh LocalAgent-unsigned.ipa
+
+      - name: Upload IPA
+        if: success()
+        uses: actions/upload-artifact@v4
+        with:
+          name: LocalAgent-unsigned-ipa
+          path: LocalAgent-unsigned.ipa
+          if-no-files-found: error
+          retention-days: 30
