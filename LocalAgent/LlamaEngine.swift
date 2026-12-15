@@ -74,7 +74,7 @@ final class LlamaEngine {
     private let queue = DispatchQueue(label: "localagent.llama.engine", qos: .userInitiated)
     private let stateLock = NSLock()
     private var cancelFlag = false
-    private var nCtxValue: Int32 = 2048
+    private var nCtxValue: Int32 = 4096
 
     private(set) var currentPath: String?
 
@@ -115,11 +115,9 @@ final class LlamaEngine {
         unloadSync()
         EngineLogCapture.shared.clear()
 
-        // 先用全部层走 GPU（Metal），失败再退回纯 CPU。
-        var loadedModel = loadModel(path: url.path, gpuLayers: 999)
-        if loadedModel == nil {
-            loadedModel = loadModel(path: url.path, gpuLayers: 0)
-        }
+        // iOS 上 Metal 首次解码有可能直接 abort 进程（加载能过、一推理就闪退），
+        // 先用纯 CPU 保证链路不崩；0.6B/1.7B 在 A15 上 CPU 也能出字。
+        var loadedModel = loadModel(path: url.path, gpuLayers: 0)
         guard let modelPtr = loadedModel else {
             throw LlamaEngineError.modelLoadFailed(url.lastPathComponent, detail: EngineLogCapture.shared.recent())
         }
@@ -292,21 +290,15 @@ final class LlamaEngine {
                 allTokens = Array(allTokens.suffix(budget))
             }
 
-            var index = 0
-            while index < allTokens.count {
-                if self.isCancelled { break }
-                let end = min(index + 512, allTokens.count)
-                var chunk = Array(allTokens[index..<end])
-                let rc: Int32 = chunk.withUnsafeMutableBufferPointer { buf -> Int32 in
-                    guard let base = buf.baseAddress else { return -1 }
-                    let batch = llama_batch_get_one(base, Int32(buf.count))
-                    return llama_decode(contextPtr, batch)
-                }
-                if rc != 0 {
-                    DispatchQueue.main.async { onError(LlamaEngineError.decodeFailed(rc)) }
-                    return
-                }
-                index = end
+            // 提示词一次性喂入；手动分片会让每片位置都从 0 开始，覆盖 KV 导致后续解码失败。
+            let rc: Int32 = allTokens.withUnsafeMutableBufferPointer { buf -> Int32 in
+                guard let base = buf.baseAddress else { return -1 }
+                let batch = llama_batch_get_one(base, Int32(buf.count))
+                return llama_decode(contextPtr, batch)
+            }
+            if rc != 0 {
+                DispatchQueue.main.async { onError(LlamaEngineError.decodeFailed(rc)) }
+                return
             }
 
             let sparams = llama_sampler_chain_default_params()
@@ -373,7 +365,7 @@ final class LlamaEngine {
                 occupied += 1
             }
 
-            let finalText = output
+            let finalText = stripThink(output)
             DispatchQueue.main.async { onDone(finalText) }
         }
     }
@@ -418,6 +410,19 @@ final class LlamaEngine {
 
         if produced <= 0 { return [] }
         return Array(tokens.prefix(Int(produced)))
+    }
+
+    /// 去掉 Qwen3 思考段 `<think>...</think>`，以及没闭合的半截 `<think>`。
+    private func stripThink(_ text: String) -> String {
+        var result = text
+        if let regex = try? NSRegularExpression(pattern: "<think>[\\s\\S]*?</think>", options: []) {
+            let range = NSRange(result.startIndex..., in: result)
+            result = regex.stringByReplacingMatches(in: result, options: [], range: range, withTemplate: "")
+        }
+        if let openRange = result.range(of: "<think>") {
+            result = String(result[openRange.upperBound...])
+        }
+        return result.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
     private func pieceBytes(token: llama_token, vocab: OpaquePointer) -> [UInt8] {
