@@ -7,6 +7,7 @@ struct ModelView: View {
 
     @State private var customURL: String = ""
     @State private var customError: String?
+    @State private var pendingDelete: InstalledModel?
 
     var body: some View {
         NavigationView {
@@ -85,6 +86,18 @@ struct ModelView: View {
                     }
                 }
 
+                Section(header: Text("文件删除留痕")) {
+                    if store.auditLog.isEmpty {
+                        Text("暂无删除记录")
+                            .font(.caption)
+                            .foregroundColor(.secondary)
+                    } else {
+                        ForEach(store.auditLog, id: \.self) { line in
+                            Text(line).font(.caption)
+                        }
+                    }
+                }
+
                 Section(header: Text("内核信息")) {
                     Text(LlamaRuntime.shortInfo)
                         .font(.caption)
@@ -103,6 +116,14 @@ struct ModelView: View {
             .onAppear {
                 store.refresh()
                 store.dismissError()
+            }
+            .alert(item: $pendingDelete) { model in
+                Alert(title: Text("删除这个模型？"),
+                      message: Text("将删除 " + model.displayName + "（" + model.sizeText + "），删除后需要重新下载。"),
+                      primaryButton: .destructive(Text("删除")) {
+                          store.delete(model)
+                      },
+                      secondaryButton: .cancel(Text("取消")))
             }
         }
         .navigationViewStyle(.stack)
@@ -195,7 +216,7 @@ struct ModelView: View {
                         .foregroundColor(.orange)
                 }
             }
-            HStack(spacing: 14) {
+            HStack(spacing: 22) {
                 Button(store.isLoadingModel ? "加载中…" : "加载") {
                     store.load(model: model.url)
                 }
@@ -207,8 +228,10 @@ struct ModelView: View {
                 }
                 .font(.caption)
 
+                Spacer()
+
                 Button("删除") {
-                    store.delete(model)
+                    pendingDelete = model
                 }
                 .font(.caption)
                 .foregroundColor(.red)

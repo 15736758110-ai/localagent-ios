@@ -593,6 +593,8 @@ final class LocalModelStore: ObservableObject {
     @Published private(set) var grammarReady: Bool?
     /// 因为系统内存告警被动卸载过模型，界面提示一句。
     @Published private(set) var autoUnloaded: Bool = false
+    /// 文件删除留痕：哪一步、删了哪个文件，便于排查包为什么消失。
+    @Published var auditLog: [String] = []
 
     let downloader = ModelDownloader.shared
     let engine = LlamaEngine()
@@ -738,6 +740,8 @@ final class LocalModelStore: ObservableObject {
             loadedName = nil
         }
         engineError = nil
+        let stamp = DateFormatter.localizedString(from: Date(), dateStyle: .short, timeStyle: .medium)
+        auditLog.insert("[\(stamp)] 手动删除 \(model.url.lastPathComponent)（\(model.sizeText)）", at: 0)
         try? FileManager.default.removeItem(at: model.url)
         refresh()
     }
