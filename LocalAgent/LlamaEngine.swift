@@ -6,7 +6,7 @@ enum LlamaEngineError: LocalizedError {
     case modelLoadFailed(String, detail: String?)
     case contextCreateFailed
     case notLoaded
-    case decodeFailed(Int32)
+    case decodeFailed(Int32, detail: String? = nil)
 
     var errorDescription: String? {
         switch self {
@@ -20,8 +20,12 @@ enum LlamaEngineError: LocalizedError {
             return "推理上下文创建失败（内存不足或量化不受支持）"
         case .notLoaded:
             return "尚未加载模型"
-        case .decodeFailed(let code):
-            return "推理执行失败，错误码 " + String(code)
+        case .decodeFailed(let code, let detail):
+            var text = "推理执行失败，错误码 " + String(code)
+            if let detail = detail, !detail.isEmpty {
+                text += "（" + detail + "）"
+            }
+            return text
         }
     }
 }
@@ -278,9 +282,17 @@ final class LlamaEngine {
                 return
             }
 
+            // 每轮都从干净的 KV 开始：完整对话提示词已经在 prompt 里，
+            // 不清空的话上一轮的缓存会让新一批 token 位置续接错位，报无效批次。
+            if let mem = llama_get_memory(contextPtr) {
+                llama_memory_clear(mem, true)
+            }
+
             var allTokens = self.tokenize(prompt, vocab: vocabPtr, addSpecial: true)
             if allTokens.isEmpty {
-                DispatchQueue.main.async { onError(LlamaEngineError.decodeFailed(-1)) }
+                DispatchQueue.main.async {
+                    onError(LlamaEngineError.decodeFailed(-1, detail: "分词结果为空"))
+                }
                 return
             }
 
@@ -297,7 +309,9 @@ final class LlamaEngine {
                 return llama_decode(contextPtr, batch)
             }
             if rc != 0 {
-                DispatchQueue.main.async { onError(LlamaEngineError.decodeFailed(rc)) }
+                DispatchQueue.main.async {
+                    onError(LlamaEngineError.decodeFailed(rc, detail: EngineLogCapture.shared.recent()))
+                }
                 return
             }
 
