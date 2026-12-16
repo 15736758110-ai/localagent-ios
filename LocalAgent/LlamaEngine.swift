@@ -133,7 +133,9 @@ final class LlamaEngine {
 
         var cparams = llama_context_default_params()
         cparams.n_ctx = UInt32(nCtxValue)
-        cparams.n_batch = 512
+        // n_batch 是单次 decode 能接收的逻辑上限；上下文长了提示词会超过 512，
+        // 报 "n_tokens exceeds n_batch"。放到与上下文同宽，内部再按 n_ubatch 拆成小片。
+        cparams.n_batch = UInt32(nCtxValue)
         cparams.n_ubatch = 512
         cparams.n_threads = threads
         cparams.n_threads_batch = threads
@@ -302,7 +304,7 @@ final class LlamaEngine {
                 allTokens = Array(allTokens.suffix(budget))
             }
 
-            // 提示词一次性喂入；手动分片会让每片位置都从 0 开始，覆盖 KV 导致后续解码失败。
+            // 提示词一次性喂入；n_batch 已放到上下文同宽，内部按 n_ubatch 自动拆片续接 KV。
             let rc: Int32 = allTokens.withUnsafeMutableBufferPointer { buf -> Int32 in
                 guard let base = buf.baseAddress else { return -1 }
                 let batch = llama_batch_get_one(base, Int32(buf.count))
@@ -426,7 +428,7 @@ final class LlamaEngine {
         return Array(tokens.prefix(Int(produced)))
     }
 
-    /// 去掉 Qwen3 思考段 `<think>...</think>`，以及没闭合的半截 `<think>`。
+    /// 去掉 Qwen3 思考段 `<think>...</think>`，以及没闭合的半截 `<think>` / 残留 `</think>`。
     private func stripThink(_ text: String) -> String {
         var result = text
         if let regex = try? NSRegularExpression(pattern: "<think>[\\s\\S]*?</think>", options: []) {
@@ -436,6 +438,8 @@ final class LlamaEngine {
         if let openRange = result.range(of: "<think>") {
             result = String(result[openRange.upperBound...])
         }
+        // 上一段没闭合时，结尾可能单独留下 `</think>`，一并清掉。
+        result = result.replacingOccurrences(of: "</think>", with: "")
         return result.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
