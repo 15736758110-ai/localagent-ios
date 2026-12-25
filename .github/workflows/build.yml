@@ -22,10 +22,29 @@ jobs:
           xcodebuild -version
           sw_vers
 
-      - name: Install XcodeGen
+      # 不走 Homebrew：macOS Intel 平台 XcodeGen 的自制包已停止支持，brew 会退化成源码
+      # 编译。实测这一步吃掉 604 秒（整次构建 790 秒里的 76%）。改用官方 release 二进制并缓存。
+      - name: Cache XcodeGen
+        uses: actions/cache@v4
+        with:
+          path: .tools/xcodegen
+          key: xcodegen-${{ runner.os }}-${{ hashFiles('.github/workflows/build.yml') }}
+
+      - name: Ensure XcodeGen
         run: |
-          brew install xcodegen || true
-          xcodegen --version
+          set -euo pipefail
+          tool_dir=".tools/xcodegen"
+          if [ -x "$tool_dir/bin/xcodegen" ]; then
+            "$tool_dir/bin/xcodegen" --version
+            echo "$tool_dir/bin" >> "$GITHUB_PATH"
+            exit 0
+          fi
+          mkdir -p .tools
+          curl -fsSL -o /tmp/xcodegen.zip https://github.com/yonaskolb/XcodeGen/releases/latest/download/xcodegen.zip
+          unzip -q /tmp/xcodegen.zip -d .tools
+          chmod +x "$tool_dir/bin/xcodegen"
+          echo "$tool_dir/bin" >> "$GITHUB_PATH"
+          "$tool_dir/bin/xcodegen" --version
 
       - name: Fetch llama.cpp xcframework
         env:
